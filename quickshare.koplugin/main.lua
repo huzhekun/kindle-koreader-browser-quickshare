@@ -26,7 +26,6 @@ local Dispatcher = require("dispatcher")
 local InputDialog = require("ui/widget/inputdialog")
 local InfoMessage = require("ui/widget/infomessage")
 local Notification = require("ui/widget/notification")
-local PluginShare = require("pluginshare")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
@@ -54,7 +53,8 @@ local state = {
     session = false,   -- the overlay was opened and not stopped
     ends = nil,        -- when the session ends, nil: when stopped
     suspended = false,
-    awake = false,     -- we keep the Kindle from sleeping
+    awake = false,     -- we want the Kindle to stay awake
+    last_reset = nil,  -- when we last restarted the Kindle's idle timer
     launched = nil,    -- when we last started the script
     stopping = false,
     ready = false,
@@ -261,18 +261,36 @@ local function launch()
         OUT, OUT, OUT, HERE, name(), INBOX))
 end
 
+--- Tinta has its own idle timer, and a sleep page that stays up during scheduled wake-ups.
+local function tinta()
+    local host = package.loaded["ui/host"]
+    if type(host) ~= "table" or type(host.isOpen) ~= "function" then return end
+    local fine, open = pcall(host.isOpen, host)
+    return fine and open and host or nil
+end
+
+--- Reset the idle timer instead of disabling the screensaver: that would disable the
+--- power button too. The screensaver may already be up when the request reaches powerd.
+local function reset_timeout()
+    local power = Device.getPowerDevice and Device:getPowerDevice()
+    if power and power.resetT1Timeout then power:resetT1Timeout() end
+end
+
 --- Keeps the Kindle awake during a session or while files arrive.
 local function update_awake()
-    local on = (state.session or state.receiving) and not state.suspended
-    if on == state.awake then return end
-    state.awake = on
-    if on then
-        UIManager:preventStandby()
-    else
-        UIManager:allowStandby()
-        if PluginShare.keepalive then return end -- the Keep alive plugin wants it on
+    local other = tinta()
+    local on = (state.session or state.receiving) and not state.suspended and not (other and other.sleeping) or false
+    if on ~= state.awake then
+        state.awake, state.last_reset = on, nil
+        if on then UIManager:preventStandby() else UIManager:allowStandby() end
     end
-    os.execute("lipc-set-prop com.lab126.powerd preventScreenSaver " .. (on and 1 or 0))
+    if not on then return end
+    local now = os.time()
+    if not state.last_reset or now < state.last_reset or now - state.last_reset >= 60 then
+        state.last_reset = now
+        pcall(reset_timeout)
+    end
+    if other and other.last_touch then other.last_touch = now end
 end
 
 local function end_session()
@@ -452,7 +470,7 @@ end
 local function check_questions()
     local open = {}
     state.receiving = false
-    if lfs.attributes(OUT, "mode") == "directory" then
+    if wanted() and not state.stopping and lfs.attributes(OUT, "mode") == "directory" then
         for name in lfs.dir(OUT) do
             local id = name:match("^ask%-(%x+)$")
             if id then open[id] = true end
@@ -672,6 +690,13 @@ end
 
 local function tick()
     state.timer = false
+    -- Tinta broadcasts Resume just before it takes down its sleep page.
+    local other = not state.suspended and tinta()
+    if other and other.sleeping then
+        update_awake()
+        state.timer = true
+        return UIManager:scheduleIn(POLL, tick)
+    end
     if not state.suspended and state.ends and os.time() >= state.ends then end_session() end
     local busy = supervise()
     if state.plugin and not state.suspended then
@@ -785,8 +810,8 @@ end
 function QuickShare:onSuspend()
     if state.plugin ~= self then return end
     state.suspended, state.receiving = true, false
-    update_awake() -- or the Kindle would show its sleep screen but never sleep
-    state.panel = false
+    update_awake()
+    check_questions() -- the receiver is stopping: close its file questions without answering
     self:hideOverlay()
     postpone_prompt()
     self:wake()
@@ -795,8 +820,7 @@ end
 function QuickShare:onResume()
     if state.plugin ~= self then return end
     state.suspended, state.drawn = false, nil
-    update_awake()
-    self:wake() -- also for what arrived just before
+    self:wake() -- check the end time before restarting the receiver or the idle timer
 end
 
 function QuickShare:onExit()

@@ -12,7 +12,9 @@ local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 
 local NAME = "To Be Read" -- also SimpleUI's name for it, in every language
-local SIZE = 85 -- percent: three rows of covers fit on Home
+-- Percent, so that Currently Reading, this row and a third one fit on Home. SimpleUI's welcome
+-- window puts its tabbed row there ("tab_grid"), which is taller than Recent.
+local SIZE, SIZE_TABBED = 85, 75
 
 local M = {}
 
@@ -145,9 +147,33 @@ function M.list()
     return files
 end
 
+local prefix = "simpleui_hs_" -- of SimpleUI's settings for Home
+
+--- Makes the covers smaller, unless the reader has chosen a size. `ours`: the size they
+--- already have from us.
+local function shrink_rows(settings, ours)
+    if settings:get(prefix .. "module_scale") or settings:get(prefix .. "scale_linked") then return end
+    local rows, size, tabbed = { "currently", "recent", "tbr" }, SIZE, {}
+    local Layout = require("infra/sui_layout")
+    local page = Layout.findPage(Layout.load(prefix), "tbr")
+    for __, entry in ipairs(page and page.modules or {}) do
+        local row = Layout.entryId(entry)
+        if row:find("^tab_grid") then
+            table.insert(rows, row)
+            tabbed[row], size = true, SIZE_TABBED
+        end
+    end
+    if size == ours then return end
+    for __, row in ipairs(rows) do
+        local now = settings:get(prefix .. row .. "_scale")
+        if now ~= (not tabbed[row] and ours or nil) or settings:get(prefix .. row .. "_thumb_scale") then return end
+    end
+    local Config = require("infra/sui_config")
+    for __, row in ipairs(rows) do Config.setModuleScale(size, row, prefix) end
+end
+
 --- Puts the row on SimpleUI's Home, below Currently Reading.
 local function add_row(settings)
-    local prefix = "simpleui_hs_"
     if settings:readSetting(prefix .. "tbr_enabled") then return end
     local function insert(rows)
         for i = #rows, 1, -1 do if rows[i] == "tbr" then table.remove(rows, i) end end
@@ -172,31 +198,31 @@ local function add_row(settings)
         settings:saveSetting(prefix .. "module_order", rows)
         settings:saveSetting(prefix .. "tbr_enabled", true)
     end
+    shrink_rows(settings)
 end
 
---- Makes the covers smaller, unless the reader has chosen a size.
-local function shrink_rows(settings)
-    local rows, prefix = { "currently", "recent", "tbr" }, "simpleui_hs_"
-    if settings:get(prefix .. "module_scale") or settings:get(prefix .. "scale_linked") then return end
-    for __, row in ipairs(rows) do
-        if settings:get(prefix .. row .. "_scale") then return end
-    end
-    local Config = require("infra/sui_config")
-    for __, row in ipairs(rows) do Config.setModuleScale(SIZE, row, prefix) end
-end
-
---- Once, when something is put in the list for the first time. What the reader
---- changes on Home after that stays.
-function M.show_row()
+--- Changes SimpleUI's settings for Home, once.
+local function once(flag, change, ...)
     local settings = package.loaded["infra/sui_store"]
-    local Screens = package.loaded["engines/sui_screen_engine"]
-    if not settings or not Screens or G_reader_settings:isTrue("readingmode_tbr_placed") then return end
-    G_reader_settings:saveSetting("readingmode_tbr_placed", true)
-    for __, change in ipairs{ add_row, shrink_rows } do
-        local ok, err = pcall(change, settings)
-        if not ok then logger.warn("readingmode: To Be Read not on Home:", err) end
-    end
-    pcall(Screens.setCfgCache, "hs", nil)
+    if not settings or G_reader_settings:isTrue(flag) then return end
+    G_reader_settings:saveSetting(flag, true)
+    local ok, err = pcall(change, settings, ...)
+    if not ok then logger.warn("readingmode: To Be Read not on Home:", err) end
+    local Screens = package.loaded["engines/sui_screen_engine"] -- not yet when KOReader starts
+    if Screens then pcall(Screens.setCfgCache, "hs", nil) end
+    return true
+end
+
+--- When something is put in the list for the first time. What the reader changes on Home
+--- after that stays.
+function M.show_row()
+    if once("readingmode_tbr_placed", add_row) then G_reader_settings:saveSetting("readingmode_tbr_fits", true) end
+end
+
+--- The first version did not look for the tabbed row, and Home was too long with it. True
+--- when Home has to be drawn again.
+function M.fit_row()
+    return G_reader_settings:isTrue("readingmode_tbr_placed") and once("readingmode_tbr_fits", shrink_rows, SIZE)
 end
 
 return M

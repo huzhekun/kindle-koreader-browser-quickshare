@@ -114,13 +114,20 @@ end
 local function card_of(file, width, height)
     local found, store = pcall(require, "bookinfomanager")
     if not found then return end
+    local first
     local ok, card = pcall(function()
+        if store.db_created and not store.db_conn then -- opening it waits 5 seconds, so see if it can be read
+            first = require("lua-ljsqlite3/init").open(store.db_location)
+            first:set_busy_timeout(200)
+            first:exec("SELECT 1 FROM config LIMIT 1;")
+        end
         store:openDbConnection()
         store.db_conn:set_busy_timeout(200) -- instead of 5 seconds, in which a page would not turn
         local info = store:getBookInfo(file, true)
         store.db_conn:set_busy_timeout(5000)
         return info and info.cover_bb and require("ui/renderimage"):scaleBlitBuffer(info.cover_bb, width, height, true)
     end)
+    if first then pcall(first.close, first) end
     if ok then return card or nil end
     logger.warn("readingmode: no picture of the next article:", card)
     -- As in articles.lua: KOReader would go on using a connection that is not in order.
@@ -450,6 +457,7 @@ function Page:about()
         table.insert(lines, _("This page could not be saved."))
     else
         table.insert(lines, meta and meta.saved and T(_("Saved copy from %1"), datetime.secondsToDateTime(meta.saved)) or _("This page is not saved."))
+        if meta and meta.missing == "pictures" then table.insert(lines, _("The text was saved, but some pictures could not be saved.")) end
     end
     if view.readingmode_article then
         table.insert(lines, T(_("The last %1 opened articles are kept, and always those in Favorites. Bookmark keeps only the link."),
@@ -473,7 +481,10 @@ end
 --- Lays out the text again with the font, size and margins chosen now, at the same place.
 function Page:restyle()
     local view, box, host = self.view, self.box, self.host
-    if view.readingmode_rest then host.replace(view, view.readingmode_rest, "ui") end
+    if view.readingmode_rest then
+        host.replace(view, view.readingmode_rest, "ui")
+        if view.readingmode_rest or not box.document then return end
+    end
     local place = view.readingmode_place
     -- From where the reader was before the first change, so that trying sizes does not drift.
     if not place or box.page_number ~= view.readingmode_page then
@@ -606,7 +617,8 @@ function Page:paintTo(bb, x, y)
     elseif self.hint_page ~= self:number() then
         self.hint = nil -- the reader has turned a page
     end
-    self.foot_title:setText(self.noticed and T(_("Not saved · %1"), self.title) or self.hint or self.title)
+    self.foot_title:setText(self.noticed and T(_("Not saved · %1"), self.title)
+        or self.view.readingmode_partial and _("Only the beginning could be shown") or self.hint or self.title)
     self.foot_title:setMaxWidth(w - 2 * margin - size.w - px(20))
     self.foot_title:paintTo(bb, x + margin, foot)
     if self.menu then self.menu:paintTo(bb, x, y) end

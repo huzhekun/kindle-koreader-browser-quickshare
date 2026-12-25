@@ -8,6 +8,7 @@ A saved web article: one ".webarticle" file.
     length: 39012              bytes of text
     pending: waiting           only when there is no text yet: a link to read later. "blocked" or
                                "failed" when it is not tried again by itself
+    missing: pictures          when only the text could be saved
     picture: 3f...a1.img 8123  one line per picture, in order
                                (empty line)
     the text (Markdown), then the pictures one after another
@@ -87,6 +88,7 @@ function Article.write(file, meta, text, dir, pictures, existing)
     local head = { "url: " .. meta.url, "title: " .. meta.title, "site: " .. meta.site,
         "saved: " .. meta.saved, "length: " .. #text }
     if meta.pending then table.insert(head, "pending: " .. meta.pending) end
+    if meta.missing == "pictures" and not pictures then table.insert(head, "missing: pictures") end
     for __, p in ipairs(pictures or {}) do table.insert(head, "picture: " .. p.name .. " " .. p.size) end
     local ok = f:write(table.concat(head, "\n"), "\n\n", text) and true or false
     for __, p in ipairs(pictures or {}) do

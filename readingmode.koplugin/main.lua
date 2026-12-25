@@ -61,6 +61,13 @@ local function article(name, ...)
     logger.warn("readingmode: saved articles,", name .. ":", value)
 end
 
+--- Runs something that KOReader calls later. An error there would end KOReader. Whether it worked.
+local function safely(what, f, ...)
+    local ok, err = pcall(f, ...)
+    if not ok then logger.warn("readingmode:", what, "failed:", err) end
+    return ok
+end
+
 local has_loading, loading = pcall(dofile, HERE .. "/loading.lua") -- or the browser's own messages
 if not has_loading then logger.warn("readingmode: no loading messages:", loading) end
 
@@ -370,7 +377,6 @@ end
 
 --- Swaps the page's content for `html`, on the same page number.
 local function replace(view, html, refresh)
-    view.readingmode_rest = nil
     local scroll = view.scroll_widget
     local box = scroll.htmlbox_widget
     local page = box.page_number
@@ -380,8 +386,15 @@ local function replace(view, html, refresh)
     end
     if pcall(load, html) then
         scroll.html_body = html
-    else
-        load(scroll.html_body)
+        view.readingmode_rest, view.readingmode_partial = nil, nil
+    elseif not pcall(load, scroll.html_body) then
+        logger.warn("readingmode: page closed: it could not be laid out again")
+        view.readingmode_url = nil -- the reading place stays as it was filed last
+        view:onClose()
+        return
+    elseif view.readingmode_rest then
+        -- The fallback is just the opening pages. Don't offer Finished or save a place in them.
+        view.readingmode_partial = true
     end
     box:setPageNumber(math.min(page, box.page_count))
     go_to_place(view)
@@ -445,7 +458,9 @@ local function show_rest(view)
     if view.readingmode_rest and scroll and scroll.htmlbox_widget.document then
         local start = socket.gettime()
         replace(view, view.readingmode_rest, "ui")
-        logger.info(("readingmode: all %d pages after %.1f s more"):format(scroll.htmlbox_widget.page_count, socket.gettime() - start))
+        if not view.readingmode_rest then
+            logger.info(("readingmode: all %d pages after %.1f s more"):format(scroll.htmlbox_widget.page_count, socket.gettime() - start))
+        end
     end
 end
 
@@ -464,7 +479,7 @@ local function fetch_images(view, args)
             replace(view, html, "full")
         end
     end
-    job.poll = function()
+    local function step()
         if active ~= job then return end
         if not images() then return cancel() end
         if not job.pid then
@@ -495,6 +510,9 @@ local function fetch_images(view, args)
             article("swapped", view)
         end
         UIManager:scheduleIn(0.25, job.poll)
+    end
+    job.poll = function()
+        if not safely("getting pictures", step) then cancel(view) end -- the text is there
     end
     UIManager:scheduleIn(0.1, job.poll) -- let the first paint finish
 end
@@ -749,11 +767,14 @@ local function improve_viewer()
         go_to_place(self)
         if page then article("opened", self, page) end
         local save, full = self.readingmode_shown, self.readingmode_full
-        if save and full then -- a new page gets its ending once it is saved
-            self.readingmode_shown = function() save() full:saved() end
+        if save then
+            self.readingmode_shown = function()
+                safely("saving the page", save)
+                if full then full:saved() end -- a new page gets its ending once it is saved
+            end
         end
         -- Not stopped by anything but closing the page: it would stay cut off.
-        if self.readingmode_rest then UIManager:scheduleIn(0.5, function() show_rest(self) end) end
+        if self.readingmode_rest then UIManager:scheduleIn(0.5, function() safely("the rest of the page", show_rest, self) end) end
     end
 end
 
@@ -766,7 +787,7 @@ ReadingMode.onExit = ReadingMode.onSuspend
 ReadingMode.onRestart = ReadingMode.onSuspend
 
 function ReadingMode:onResume() article("queue", "wake") end
-ReadingMode.onNetworkConnected = ReadingMode.onResume
+function ReadingMode:onNetworkConnected() article("queue", "connected") end
 
 --- For Quick Share. Keeps a link or a received file in To Be Read; false when that is not possible.
 function ReadingMode:readLater(what) return article("later", what) or false end

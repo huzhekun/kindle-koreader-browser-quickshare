@@ -426,6 +426,14 @@ assert(#seen.html > 8000 and #seen.html < 9000 and seen.html == long:sub(1, #see
 lv.scroll_widget.htmlbox_widget.page_number = 2; rm:onSuspend(); run()
 assert(swaps == 1 and lv.scroll_widget.html_body == long and lv.scroll_widget.htmlbox_widget.page_number == 2 and #queue == 0, "rest of the article")
 lv = setmetatable({}, { __index = viewer }); lv:init(); lv:onCloseWidget(); run(); assert(swaps == 1, "laid out after closing")
+lv = setmetatable({}, { __index = viewer }); lv:init()
+do
+    local box = lv.scroll_widget.htmlbox_widget
+    local load = box.setContent
+    function box:setContent(html) if html == long then error("layout failed") end load(self, html) end
+    run()
+    assert(box.document and lv.readingmode_rest == long and lv.readingmode_partial, "excerpt counted as a whole article")
+end
 -- pictures that arrive first bring the whole article with them
 pending = true; lv = setmetatable({}, { __index = viewer }); lv:init(); local rest = table.remove(queue, 1); local other = table.remove(queue, 1)
 if not lv.readingmode_rest then error("no rest") end
@@ -569,7 +577,7 @@ do
     local function basename(p) return p:match("[^/]+$") end
     local function copy(t) if type(t) ~= "table" then return t end local c = {} for k, v in pairs(t) do c[k] = copy(v) end return c end
     local stored, list_full = nil, false -- KOReader's file of collections
-    local written = {} -- and of settings
+    local written = disk -- settings files hold the table that dofile would return
     local load_file = dofile dofile = function(p) if p == "/settings/collection.lua" then return stored end if p:find("^/settings/") then return written[p] end return load_file(p) end
     local modules = {
         ["document/document"] = { extend = function(_, t) return t end }, ["ffi/blitbuffer"] = {},
@@ -590,7 +598,7 @@ do
         ["libs/libkoreader-lfs"] = { mkdir = function(p) disk[p] = disk[p] or true end, attributes = function(p, k) local d = disk[p] if d then return k == "size" and (type(d) == "string" and #d) or k == "modification" and 7 or type(d) == "string" and "file" or "directory" end end,
             dir = function(d) local names = {} for p in pairs(disk) do if p:sub(1, #d + 1) == d .. "/" then names[#names + 1] = basename(p) end end table.sort(names) local i = 0 return function() i = i + 1 return names[i] end end },
         util = { fixUtf8 = function(s) return s end, diskUsage = function() return { available = 1e9 } end, getFriendlySize = function(n) return n .. " B" end },
-        luasettings = { open = function(_, file) return { data = copy(written[file]) or {}, readSetting = function(self, k) return self.data[k] end, saveSetting = function(self, k, v) self.data[k] = v end, delSetting = function(self, k) self.data[k] = nil end, flush = function(self) if not full then written[file] = copy(self.data) end end } end },
+        luasettings = { open = function(_, file) return { data = copy(written[file]) or {}, readSetting = function(self, k) return self.data[k] end, saveSetting = function(self, k, v) self.data[k] = v end, delSetting = function(self, k) self.data[k] = nil end, flush = function(self) written[file] = full and "short write" or copy(self.data) end } end },
         datastorage = { getSettingsDir = function() return "/settings" end, getFullDataDir = function() return "/mnt/us/koreader" end },
         gettext = setmetatable({ ngettext = function(a, b, n) return n == 1 and a or b end }, { __call = function(_, s) return s end }),
     }
@@ -673,6 +681,7 @@ do
     v = read_page("https://a.example/1") require("util").diskUsage = function() return { available = 100 * 1024 * 1024 } end
     v.scroll_widget.html_body = '<img src="1a.img">' M.swapped(v) for _ = 1, 3 do run() end
     assert(#Article.read(v.readingmode_article).pictures == 0, "saved pictures without space")
+    assert(v.readingmode_meta.missing == "pictures" and not v.readingmode_save_failed, "picture failure not reported")
     full = true v = read_page("https://a.example/full") assert(not v.readingmode_article and not M.save_place(v, 3, 9), "saved on a full disk") full = false
     -- the page says so, and tries again
     full = true assert(v.readingmode_save_failed and not M.save_retry(v) and v.readingmode_save_failed, "failed save not told") M.page_menu(v) assert(top().buttons[1][1].text == "Try saving again") table.remove(shown) full = false
@@ -693,6 +702,7 @@ do
     -- KOReader starts again, then there is Wi-Fi; oldest first, one at a time, not while a page gets its pictures
     net["https://www.a.example/one"], net["https://a.example/two"] = { "# First: story\n\ntext" }, { "# Second\n\ntext", "https://b.example/2?utm_medium=y" }
     M.queue("sleep") for _ = 1, 3 do run() end assert(#queue == 0, "looks for Wi-Fi during sleep")
+    net.up = true M.queue("connected") run() assert(#queue == 0 and #net.asked == 0, "Wi-Fi woke the queue during sleep")
     net.up, net.busy = true, true M.queue("wake") for _ = 1, 3 do run() end assert(#net.asked == 0) net.busy = false
     run() assert(#net.asked == 1 and net.asked[1] == "https://www.a.example/one") for _ = 1, 6 do run() end
     local two = DIR .. "/Second (b.example).webarticle"
@@ -817,12 +827,13 @@ do
     restart() assert(row():find("^r.example_short,") and listed(name("r.example_short (r.example)")), "a short write lost a link: " .. row())
     -- the other way round: the list can be written and the index not
     full = true assert(M.later("https://r.example/6") == false and M.later("https://r.example/none") == false) full = false assert(not row():find("R6") and not row():find("none") and count("none") == 0, row())
+    assert(index()["https://r.example/short"].unread and not index()["https://r.example/6"].unread, "short write damaged the index")
     -- stopped while an article gets its name: before and after the file had it, the list still has the old one
     for _, moved in ipairs{ false, true } do
         local url, old, new = "https://n.example/" .. tostring(moved), name("n.example_" .. tostring(moved) .. " (n.example)"), name("N" .. tostring(moved) .. " (n.example)")
         assert(M.later(url)) local rename = os.rename
         os.rename = function(a, b) if a ~= old then return rename(a, b) end if moved then rename(a, b) end error("power off") end
-        assert(not pcall(read_page, url, "# N" .. tostring(moved) .. "\n\ntext")) os.rename = rename
+        read_page(url, "# N" .. tostring(moved) .. "\n\ntext") os.rename = rename
         assert(index()[url].was and listed(old)) restart()
         assert(disk[new] and not disk[old] and listed(new) and not listed(old) and row():find("N" .. tostring(moved)) and not index()[url].was and index()[url].unread, "a rename was lost: " .. row())
         assert(M.place(url) == nil and M.next_unread().file == new)
@@ -877,7 +888,12 @@ do
     assert(not M.save_retry(v)) full = false assert(M.save_retry(v) and v.readingmode_article == file and Article.read(file).text == "# Q\n\nnew" and not v.readingmode_save_failed)
     -- its pictures come after the text
     disk["/show/1a.img"] = "first" v = { readingmode_url = "https://q.example/1", markdown = "# Q\n\nnewer", scroll_widget = { html_body = '<img src="1a.img">' } } hold = true M.opened(v, {}) run()
-    assert(held and Article.read(file).text == "# Q\n\nnewer" and #Article.read(file).pictures == 0) held() held, hold = nil, false run() assert(#Article.read(file).pictures == 1)
+    assert(held and Article.read(file).text == "# Q\n\nnewer" and #Article.read(file).pictures == 0) held() held, hold = nil, false run() assert(#Article.read(file).pictures == 1 and not v.readingmode_meta.missing)
+    -- A picture writer left behind by a restart cannot replace a newer revision.
+    hold = true v = { readingmode_url = "https://q.example/1", markdown = "# Q\n\nolder", scroll_widget = { html_body = '<img src="1a.img">' } }
+    M.opened(v, {}) run() local orphan = assert(held) hold = false restart()
+    read_page("https://q.example/1", "# Q\n\nlatest") orphan()
+    assert(Article.read(file).text == "# Q\n\nlatest", "orphan replaced newer text")
     -- cannot be deleted: everything about it stays
     stuck, shown = file, {} assert(M.remove(file) == false and disk[file] and places[file] and index()["https://q.example/1"] and require("readhistory"):getIndexByFile(file) and #shown == 0, "forgot a file that is there")
     assert(M.remove(file, true) == false and top().text:find("Couldn't remove")) stuck = nil assert(M.remove(file) == true and not disk[file] and not places[file] and not index()["https://q.example/1"])
@@ -893,6 +909,14 @@ do
         end
         assert(places[file].percent_finished == 0 and places[file].summary.status == "reading" and not places[file].readingmode_place and index()["https://q.example/end"].unread and row():find("^End,") and count("sh.example") == 0 and count("/End") == 1, way .. ": " .. row())
     end
+    -- A redirect whose link cannot be removed must not block the next download.
+    stuck, net.up = name("sh.example_3 (sh.example)"), true
+    net["https://sh.example/3"] = { "# End\n\ntext", "https://q.example/end" }
+    net["https://q.example/next"] = { "# Next\n\ntext" }
+    M.later("https://sh.example/3") M.later("https://q.example/next") for _ = 1, 8 do run() end
+    assert(disk[stuck] and disk[name("Next (q.example)")], "could not remove a duplicate, queue stopped")
+    stuck = nil clock = clock + 1e5 for _ = 1, 5 do run() end assert(count("sh.example") == 0, "duplicate not retried")
+    net.up = false
     -- names and addresses
     assert(M.later("HTTPS://[2001:db8::1]:8080/" .. ("x"):rep(400)) and row():find("^2001_db8") or row():find("^%[2001_db8"), row()) for p in pairs(disk) do assert(not basename(p):find('[:*?"<>|]') and #basename(p) + 5 <= 255, p) end
     v = read_page("https://" .. ("long."):rep(40) .. "example/1", "# " .. ("\195\169"):rep(80) .. "\n\ntext") assert(v.readingmode_article and #basename(v.readingmode_article) + 5 <= 255)
@@ -900,5 +924,59 @@ do
     -- the last book is a book
     table.insert(history, { file = "/b.epub", select_enabled = true }) settings.lastfile = history[1].file
     require("readhistory"):ensureLastFile() assert(settings.lastfile == "/b.epub", "last book")
+    -- something fails in what KOReader calls later: it goes on, and so do the other articles
+    net.up, net.asked, net["https://z.example/1"], net["https://z.example/2"] = true, {}, { "# Z1\n\ntext" }, { "# Z2\n\ntext" }
+    local fork, tries = require("ffi/util").runInSubProcess, 0
+    require("ffi/util").runInSubProcess = function(f) tries = tries + 1 if tries == 1 then error("no memory") end return fork(f) end
+    M.later("https://z.example/1") for _ = 1, 9 do run() end assert(tries > 1 and row():find("^Z1,"), "stopped after an error: " .. row()) require("ffi/util").runInSubProcess = fork
+    net["https://z.example/2"] = nil host.explain = function() error("odd") end M.later("https://z.example/2") for _ = 1, 6 do run() end assert(times("z.example/2") == 1 and waits("z.example_2 (z.example)") == "waiting", "given up, or no pause after an error")
+    host.explain, net["https://z.example/2"] = Loading.explain, { "# Z2\n\ntext" } clock = clock + 1e5 for _ = 1, 9 do run() end assert(row():find("^Z2,"), "lost after an error: " .. row())
+    local process = require("ffi/util")
+    local done = process.isSubProcessDone
+    process.isSubProcessDone = function() process.isSubProcessDone = done error("poll failed") end
+    net["https://z.example/3"] = { "# Z3\n\ntext" }
+    M.later("https://z.example/3") for _ = 1, 6 do run() end assert(row():find("^Z3,"), "queue stopped during poll")
+    net["https://z.example/4"] = "!Reader: HTTP 503"
+    M.later("https://z.example/4") for _ = 1, 4 do run() end assert(times("z.example/4") == 1)
+    M.remove(name("z.example_4 (z.example)")) net["https://z.example/4"] = { "# Z4\n\ntext" }
+    M.later("https://z.example/4") for _ = 1, 4 do run() end assert(row():find("^Z4,"), "new share inherited the retry delay")
+    -- When the queue has room only for text the notice travels with the saved copy.
+    local usage = require("util").diskUsage
+    require("util").diskUsage = function() return { available = 1 } end
+    net["https://z.example/5"] = { "# Z5\n\ntext" }
+    M.later("https://z.example/5") for _ = 1, 4 do run() end
+    require("util").diskUsage = usage
+    local z5 = name("Z5 (z.example)")
+    assert(Article.read(z5).whole and Article.read(z5).missing == "pictures")
+    local got
+    ui.webbrowser = { showMarkdownPage = function(self, p) got = p self.markdown_viewer = {} end }
+    assert(M.open(z5) and got.readingmode_meta.missing == "pictures") ui.webbrowser = nil
+    v = { readingmode_url = "https://z.example/5", markdown = got.markdown, scroll_widget = { html_body = '<img src="1a.img">' } }
+    M.opened(v, got) for _ = 1, 4 do run() end
+    assert(not v.readingmode_meta.missing and not Article.read(z5).missing and #Article.read(z5).pictures == 1, "stale notice")
+    -- the menu of a page with a very long title
+    v = read_page("https://z.example/long", "# " .. ("long "):rep(200) .. "\n\ntext") M.page_menu(v) assert(#top().title < 250 and top().title:find("…\nSaved copy", 1, true), top().title)
+    -- To Be Read on SimpleUI's Home: the rows get smaller once, and not when the reader chose a size. With the row of tabs, which is taller, more so
+    local function home(rows, had, done)
+        for _, k in ipairs{ "simpleui_layout", "readingmode_tbr_placed", "readingmode_tbr_fits" } do settings[k] = nil end
+        local ui_settings = had or {} ui_settings.simpleui_layout = { pages = { { modules = rows } } }
+        package.loaded["infra/sui_store"] = { get = function(_, k) return ui_settings[k] end, readSetting = function(_, k) return ui_settings[k] end, saveSetting = function(_, k, x) ui_settings[k] = x end }
+        package.loaded["infra/sui_config"] = { setModuleScale = function(size, id, prefix) ui_settings[prefix .. id .. "_scale"] = size end }
+        package.loaded["infra/sui_layout"] = { load = function() return ui_settings.simpleui_layout end, save = function(l) ui_settings.simpleui_layout = l end, entryId = function(e) return type(e) == "table" and e.id or e end,
+            findPage = function(l, id) for _, page in ipairs(l.pages) do for _, e in ipairs(page.modules) do if (type(e) == "table" and e.id or e) == id then return page end end end end }
+        local List, changed = load_file(dir .. "/readingmode.koplugin/toberead.lua"), nil
+        if done then settings.readingmode_tbr_placed = true changed = List.fit_row() else assert(not List.fit_row()) List.show_row() end
+        assert(not List.fit_row() and settings.readingmode_tbr_fits, "not once") local names, sizes = {}, {}
+        for i, e in ipairs(rows) do names[i] = type(e) == "table" and e.id or e sizes[i] = tostring(ui_settings["simpleui_hs_" .. names[i] .. "_scale"]) end
+        return table.concat(names, ",") .. " " .. table.concat(sizes, ","), changed
+    end
+    local function is(got, want) assert(got == want, tostring(got) .. " instead of " .. want) end
+    local old = { simpleui_hs_currently_scale = 85, simpleui_hs_recent_scale = 85, simpleui_hs_tbr_scale = 85 }
+    is(home{ "currently", "recent" }, "currently,tbr,recent 85,85,85") is(home{ "currently", { id = "tab_grid_glance" } }, "currently,tbr,tab_grid_glance 75,75,75")
+    is(home({ "currently", "recent" }, { simpleui_hs_recent_scale = 110 }), "currently,tbr,recent nil,nil,110") is(home({ "currently", "tab_grid" }, { simpleui_hs_tab_grid_scale = 90 }), "currently,tbr,tab_grid nil,nil,90")
+    is(home({ "currently", "tab_grid" }, { simpleui_hs_module_scale = 95 }), "currently,tbr,tab_grid nil,nil,nil") is(home{ "tab_grid", "tbr", "currently" }, "tab_grid,tbr,currently nil,nil,nil")
+    is(home({ "currently", "tbr", "tab_grid_glance" }, copy(old), true), "currently,tbr,tab_grid_glance 75,75,75") is(home({ "currently", "tbr", "recent" }, copy(old), true), "currently,tbr,recent 85,85,85")
+    local own = copy(old) own.simpleui_hs_tbr_scale = 100 is(home({ "currently", "tbr", "tab_grid_glance" }, own, true), "currently,tbr,tab_grid_glance 85,100,nil")
+    for _, m in ipairs{ "infra/sui_store", "infra/sui_config", "infra/sui_layout" } do package.loaded[m] = nil end
 end
 print("articles: all checks passed")

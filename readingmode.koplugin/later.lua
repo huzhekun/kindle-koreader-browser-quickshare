@@ -40,7 +40,7 @@ local M = {}
 local articles
 local job -- { pid, address, entry, file, stage, folder, polls }
 local serial = 0
-local pauses = {} -- address -> { length, from }
+local pauses = setmetatable({}, { __mode = "k" }) -- by entry: a new share after removal starts fresh
 local awake, offline = true, false
 local check, poll
 
@@ -78,7 +78,7 @@ local function next_one()
     local all = articles.index.data
     for url, entry in pairs(all) do
         if entry.wanted then
-            local pause = pauses[url]
+            local pause = pauses[entry]
             local passed = pause and os.time() - pause.from
             if passed and passed >= 0 and passed < pause.length then
                 waiting = true
@@ -90,13 +90,33 @@ local function next_one()
     return address, waiting
 end
 
+--- Not again at once.
+local function wait_longer(entry)
+    local old = pauses[entry]
+    pauses[entry] = { from = os.time(), length = old and math.min(old.length * 2, LONGEST_PAUSE) or FIRST_PAUSE }
+end
+
+--- An error in what runs later by itself would end KOReader.
+local function safely(f)
+    return function()
+        local this = job
+        local ok, err = pcall(f)
+        if ok then return end
+        logger.warn("readingmode: to read later:", err)
+        -- Until the child is reaped, check() would just return and the queue would stop.
+        if job then return UIManager:scheduleIn(1, poll) end
+        if this then clean(this) wait_longer(this.entry) end
+        look(LOOK)
+    end
+end
+
 --- `result` is "ok" or why it failed.
 local function ended(address, entry, result)
     logger.info("readingmode: to read later:", address, result)
     if articles.index.data[address] == entry then
         if result == "ok" and not articles.done(address, entry) then result = "not saved" end
         if result == "ok" then
-            pauses[address], entry.tries = nil, nil
+            pauses[entry], entry.tries = nil, nil
         else
             local __, again = articles.host.explain(result)
             if again == "perhaps" then
@@ -104,8 +124,7 @@ local function ended(address, entry, result)
                 again = entry.tries < TRIES
             end
             if again then
-                local old = pauses[address]
-                pauses[address] = { from = os.time(), length = old and math.min(old.length * 2, LONGEST_PAUSE) or FIRST_PAUSE }
+                wait_longer(entry)
             else
                 entry.wanted, entry.why, entry.tries = nil, result, nil
             end
@@ -116,7 +135,7 @@ local function ended(address, entry, result)
     look(1)
 end
 
-poll = function()
+poll = safely(function()
     if not job then return end
     local this, result = job, nil
     if ffiutil.isSubProcessDone(this.pid) then
@@ -143,7 +162,7 @@ poll = function()
     end
     clean(this)
     ended(this.address, this.entry, result and result ~= "" and result or "no connection or timeout")
-end
+end)
 
 local function start_job(address, entry)
     local host, file = articles.host, articles.path(entry)
@@ -175,7 +194,7 @@ local function start_job(address, entry)
     UIManager:scheduleIn(1, poll)
 end
 
-check = function()
+check = safely(function()
     if not awake or job then return end
     local host, address, waiting = articles.host, next_one()
     if not address and not waiting then return end -- nothing left, no more looking
@@ -189,21 +208,28 @@ check = function()
         return look(LOOK)
     end
     if offline then -- another network, another chance
-        offline, pauses = false, {}
+        offline = false
+        for entry in pairs(pauses) do pauses[entry] = nil end
         return check()
     end
     if not address then return look(LOOK) end
     if host.loading() then return look(3) end -- the open page comes first
     start_job(address, entry)
-end
+end)
 
 --- Something new is wanted.
 function M.wake(seconds) if articles and not job then look(seconds or 0.5) end end
 
---- After sleep, or when there is a network: tries again at once.
-function M.resume()
-    awake, pauses = true, {}
+--- A scheduled wake-up can connect to Wi-Fi while the reader is still asleep.
+function M.connected()
+    if not awake then return end
+    for entry in pairs(pauses) do pauses[entry] = nil end
     M.wake(3)
+end
+
+function M.resume()
+    awake = true
+    M.connected()
 end
 
 --- Leaves this file alone from now on. It stays wanted if it was.

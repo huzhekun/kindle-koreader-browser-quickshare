@@ -214,6 +214,17 @@ store.card, store.closed = nil, 0 plain_end("none") assert(not warned and store.
 store.asked = 1 page:show_menu("main") where(page) page:show_menu(nil) where(page) assert(store.asked == 1, "looked again while it is on the screen")
 store.card = {} page:go(2) where(page) page:go(3) expect(page, 3, "partial", "made meanwhile") assert(store.asked == 2 and #taps(page.ending, {}) == 4) store.card = nil
 for i, how in ipairs{ "once", "twice" } do store.fails = how plain_end("locked") assert(warned:find("database is locked") and store.closed == i and store.db_conn == nil) end store.fails = nil
+-- Opening the store waits 5 seconds when it is locked: tried with a short wait first, and not opened then
+local opened, first, open_store = 0, nil, store.openDbConnection
+package.preload["lua-ljsqlite3/init"] = function() return { open = function(where_)
+    assert(where_ == "/covers") first = {}
+    return { set_busy_timeout = function(_, ms) first.wait = ms end, exec = function() assert(first.wait <= 200) if store.fails then error("database is locked") end end, close = function() first.closed = true end }
+end } end
+function store:openDbConnection() opened = opened + 1 open_store(self) end
+store.db_location, store.db_created, store.fails, store.db_conn, store.card = "/covers", true, "once", nil, {}
+plain_end("locked before it is opened") assert(opened == 0 and first.closed and store.db_conn == nil and warned:find("database is locked"))
+store.fails, warned = nil, nil page:go(2) where(page) page:go(3) where(page) assert(opened == 1 and first.closed and #taps(page.ending, {}) == 4 and not warned, "there again")
+first = nil page = make(3, 300) page:go(3) where(page) assert(not first and #taps(page.ending, {}) == 4, "it is open already") store.card = nil
 package.loaded.bookinfomanager, package.preload.bookinfomanager = nil, nil plain_end("no store") assert(not warned)
 
 -- Without a next article, with one read before, without the functions, not saved, not complete
@@ -234,6 +245,8 @@ page:go(3) expect(page, 3, "partial", "back") assert(page:at_end() and page:tota
 page:go(4) expect(page, 4, "partial", "the page of its own") assert(find(page.ending, "Big") and page:at_end())
 
 -- Not saved
+page, view = make(3, 300) view.readingmode_meta.missing = "pictures" page:about()
+assert(windows[1].title:find("pictures could not be saved") and not page:not_saved() and #windows[1].buttons == 1)
 page, view = make(3, 300, { readingmode_article = false }) view.readingmode_save_failed = true page:saved() expect(page, 1, "ui part", "only the footer") assert(page.foot_title.text == "Not saved · The walk")
 page:saved() expect(page, 1, "", "nothing new") page:about() assert(windows[1].title:find("could not be saved") and not windows[1].title:find("Favorites") and #windows[1].buttons == 1) windows = {}
 host.articles.save_retry = call("save_retry") page:show_menu("main") where(page) page:about() assert(windows[1].buttons[1][1].text == "Try saving again")
@@ -247,6 +260,7 @@ page:show_menu("main") assert(find(page.menu, "Remove") == false and find(page.m
 view.readingmode_article = "/a/this" page:saved() assert(page:at_end()) expect(page, 3, "ui", "saved while the last page is open")
 page, view = make(3, 1300, { readingmode_article = false }) view.readingmode_article = "/a/this" page:saved() expect(page, 1, "ui part", "only the page number changes")
 page, view = make(3, 300, { readingmode_rest = "rest" }) assert(page:total() == nil and page.foot_page.text == "1") page:go(9) assert(page:number() == 3 and not page:at_end())
+view.readingmode_partial = true where(page) assert(not page.ending and page.foot_title.text == "Only the beginning could be shown") view.readingmode_partial = nil
 
 -- Failures
 page, view, box = make(3, 300) box.setPageNumber = function() error("broken") end page:onTapPage(at(900, 700)) assert(warned:find("broken") and #soon == 1) soon[1]() did("plain")

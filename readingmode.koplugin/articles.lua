@@ -65,6 +65,19 @@ local function exists(file) return lfs.attributes(file, "mode") == "file" end
 local function site_of(url) return (url:match("^https?://([^/?#]+)"):gsub("^.*@", ""):gsub(":%d+$", ""):gsub("^www%.", "")) end
 local function browser() local ui = host.ui() return ui and ui.webbrowser end
 
+--- For what runs later by itself: an error there would end KOReader.
+local function safely(f, ...)
+    local ok, err = pcall(f, ...)
+    if not ok then logger.warn("readingmode: saved articles:", err) end
+    return ok
+end
+
+--- A long title or address would push the buttons of a dialog off the screen.
+local function shorten(text)
+    if #text <= 160 then return text end
+    return util.fixUtf8(text:sub(1, 160), "") .. "…"
+end
+
 function M.is_article(file) return type(file) == "string" and file:lower():sub(-#ENDING - 1) == "." .. ENDING end
 
 local TRACKING = { fbclid = true, gclid = true, dclid = true, msclkid = true, igshid = true, mc_cid = true, mc_eid = true }
@@ -107,14 +120,29 @@ local function find(url, any)
     if entry and exists(path(entry)) and (entry.pending or address_in(path(entry)) == url) then return entry, url end
 end
 
---- Writes the index, and looks whether that worked for this address: KOReader does not notice a full disk.
-local function write_index(url)
-    index:flush()
-    local ok, all = pcall(dofile, INDEX)
-    local there, entry = ok and type(all) == "table" and all[url], index:readSetting(url)
-    if type(there) == "table" and there.name == entry.name and there.unread == entry.unread
-        and there.unlisted == entry.unlisted and there.pending == entry.pending then return true end
+--- LuaSettings can truncate the live index on a full disk or a power cut. Its backup
+--- can be older than several downloads. Replace only with a readable, complete file.
+function index:flush()
+    local part = INDEX .. ".part"
+    os.remove(part)
+    local next_index = LuaSettings:open(part)
+    next_index.data = self.data
+    next_index:flush()
+    local ok, all = pcall(dofile, part)
+    if ok and type(all) == "table" and os.rename(part, INDEX) then
+        pcall(ffiutil.fsyncDirectory, INDEX)
+        return all
+    end
+    os.remove(part)
     logger.warn("readingmode: could not write the index")
+end
+
+--- Also checks the entry for this address before acknowledging a share or moving its file.
+local function write_index(url)
+    local all = index:flush()
+    local there, entry = all and all[url], index:readSetting(url)
+    if type(there) == "table" and there.name == entry.name and there.unread == entry.unread
+        and there.unlisted == entry.unlisted and there.pending == entry.pending and there.was == entry.was then return true end
     return false
 end
 
@@ -130,6 +158,7 @@ end
 -- Saving: one file at a time, in a process of its own, because megabytes take seconds.
 
 local saving -- { pid, request } of the process that runs
+local serial = 0
 local waiting = {} -- requests by file; a newer one replaces an older one
 local save_next
 
@@ -164,7 +193,7 @@ local function make_cover(file, again, failed)
     if not done then
         failed = (failed or 0) + 1
         if failed < 5 then
-            UIManager:scheduleIn(2, function() if exists(file) then make_cover(file, again, failed) end end)
+            UIManager:scheduleIn(2, function() if exists(file) then safely(make_cover, file, again, failed) end end)
         end
         return
     end
@@ -181,30 +210,43 @@ local function save_done()
     end
     local request = saving.request
     saving = nil
-    local meta = Article.read(request.file, true)
-    if meta then
-        logger.info("readingmode: saved", request.file, "with", #meta.pictures, "of", #request.pictures, "pictures")
-        make_cover(request.file, true)
-    end
-    save_next()
+    request.meta.missing = "pictures"
+    safely(function()
+        -- A child can outlive KOReader. Only its parent may replace the text copy.
+        local meta = Article.read(request.stage, true)
+        if meta and meta.whole and #meta.pictures == #request.pictures and belongs_to(request.file, request.meta.url)
+            and os.rename(request.stage, request.file) then
+            request.meta.missing = nil
+            pcall(ffiutil.fsyncDirectory, DIR)
+        end
+    end)
+    os.remove(request.stage)
+    os.remove(request.stage .. ".part")
+    if request.meta.missing then logger.warn("readingmode: could not save pictures", request.file) end
+    if exists(request.file) then safely(make_cover, request.file, true) end
+    safely(save_next)
 end
 
 save_next = function()
     local file, request = next(waiting)
     if saving or not file then return end
     waiting[file] = nil
-    local pid = ffiutil.runInSubProcess(function()
+    serial = serial + 1
+    request.stage = DIR .. "/pictures-" .. ffi.C.getpid() .. "-" .. os.time() .. "-" .. serial .. ".part"
+    local ok, pid = pcall(ffiutil.runInSubProcess, function()
         pcall(function() ffi.C.nice(19) end)
         local size = #request.text
         for __, p in ipairs(request.pictures) do size = size + p.size end
         local free = util.diskUsage(DIR).available
-        if free and free > size + RESERVE then Article.write(file, request.meta, request.text, host.show, request.pictures, true) end
+        if free and free > size + RESERVE then Article.write(request.stage, request.meta, request.text, host.show, request.pictures) end
     end)
-    if pid then
+    if ok and pid then
         saving = { pid = pid, request = request }
         UIManager:scheduleIn(0.5, save_done)
     else
+        request.meta.missing = "pictures"
         logger.warn("readingmode: no process to save", file)
+        save_next()
     end
 end
 
@@ -214,9 +256,10 @@ local function stop_saving(file)
     if not saving or saving.request.file ~= file then return end
     ffiutil.terminateSubProcess(saving.pid)
     ffiutil.isSubProcessDone(saving.pid, true)
+    os.remove(saving.request.stage)
+    os.remove(saving.request.stage .. ".part")
     saving = nil
     UIManager:unschedule(save_done)
-    os.remove(file .. ".part")
     save_next()
 end
 
@@ -360,7 +403,8 @@ local function check_index()
     for name in pairs(names) do
         local file = DIR .. "/" .. name
         if name:match("%.part$") then
-            if not (saving and saving.request.file .. ".part" == file) and not later.writes(file) then os.remove(file) end
+            local stage = saving and saving.request.stage
+            if not (stage and (stage == file or stage .. ".part" == file)) and not later.writes(file) then os.remove(file) end
         elseif M.is_article(name) then
             local meta = Article.read(file, true)
             local url = meta and meta.url and M.address(meta.url)
@@ -449,7 +493,7 @@ local function settle(asked, meta)
             other.from = other.from or {}
             other.from[asked] = true
             toberead.add(path(other)) -- before the link goes: one of the two is always there
-            remove{ path(entry) }
+            if not remove{ path(entry) } then return end -- otherwise the queue would retry this every second
             return other
         end
         local from = other and other.from or entry.from or {}
@@ -464,6 +508,7 @@ local function settle(asked, meta)
     entry.name, entry.was = new_name(meta.title, meta.site), before
     index:saveSetting(url, entry)
     if write_index(url) and os.rename(old, path(entry)) then
+        pcall(ffiutil.fsyncDirectory, DIR)
         toberead.renamed(old, path(entry))
         cards("deleteBookInfo", old)
     else
@@ -563,7 +608,7 @@ function M.opened(view, page)
     end
     view.readingmode_shown = function()
         view.readingmode_shown = nil
-        shown(view)
+        safely(shown, view)
     end
     UIManager:tickAfterNext(function()
         if view.readingmode_shown then UIManager:scheduleIn(0.2, view.readingmode_shown) end
@@ -574,8 +619,10 @@ end
 function M.swapped(view)
     if not view.readingmode_article then return end -- `shown` does it
     UIManager:tickAfterNext(function() -- after they are painted
-        if not belongs_to(view.readingmode_article, view.readingmode_url) then return end
-        if not save_again(view) and not view.readingmode_loading and not saving then make_cover(view.readingmode_article) end
+        safely(function()
+            if not belongs_to(view.readingmode_article, view.readingmode_url) then return end
+            if not save_again(view) and not view.readingmode_loading and not saving then make_cover(view.readingmode_article) end
+        end)
     end)
 end
 
@@ -667,7 +714,8 @@ end
 local function draw_cards()
     tries = tries - 1
     for file in pairs(making) do
-        if tries > 0 and not has_card(file) then return UIManager:scheduleIn(0.5, draw_cards) end
+        local ok, there = pcall(has_card, file)
+        if tries > 0 and ok and not there then return UIManager:scheduleIn(0.5, draw_cards) end
         making[file] = nil
     end
     home_changed()
@@ -724,7 +772,7 @@ function M.closed(view)
     view.readingmode_shown = nil
     if not view.readingmode_article then return end
     view.readingmode_closed = true
-    UIManager:nextTick(M.left, view)
+    UIManager:nextTick(safely, M.left, view)
 end
 
 local fresh -- true while asking for a download although there is a saved copy
@@ -755,10 +803,8 @@ local function open_pending(url, entry)
     end
     if not entry.why then return get() end
     local ConfirmBox = require("ui/widget/confirmbox")
-    local label = url:gsub("^https?://", "")
-    if #label > 160 then label = util.fixUtf8(label:sub(1, 160), "") .. "…" end
     UIManager:show(ConfirmBox:new{
-        text = T(_("This article could not be downloaded: %1."), (host.explain(entry.why))) .. "\n\n" .. label,
+        text = T(_("This article could not be downloaded: %1."), (host.explain(entry.why))) .. "\n\n" .. shorten(url:gsub("^https?://", "")),
         ok_text = _("Try again"),
         ok_callback = get,
         cancel_text = _("Close"),
@@ -829,7 +875,8 @@ local function open_file(file, context)
     local reopen = closes_to_home()
     web:showMarkdownPage({
         title = meta.title or url, source_url = url, markdown = meta.text, source_context = context or "article",
-        readingmode_article = file, readingmode_unpack = size > LARGE, readingmode_meta = { url = url, title = meta.title or url, site = meta.site or "", saved = meta.saved or os.time() },
+        readingmode_article = file, readingmode_unpack = size > LARGE, readingmode_meta = { url = url, title = meta.title or url,
+            site = meta.site or "", saved = meta.saved or os.time(), missing = meta.missing },
     }, web.markdown_viewer ~= nil, true)
     web.markdown_viewer.readingmode_reopen_home = reopen
     return true
@@ -1081,8 +1128,11 @@ local function write_later(stage, url, text, html, folder)
     local size = #text
     for __, p in ipairs(pictures) do size = size + p.size end
     local free = util.diskUsage(DIR).available
-    return free and free > size + RESERVE and Article.write(stage, meta, text, folder, pictures)
-        or Article.write(stage, meta, text)
+    if #pictures > 0 then
+        if free and free > size + RESERVE and Article.write(stage, meta, text, folder, pictures) then return true end
+        meta.missing = "pictures"
+    end
+    return Article.write(stage, meta, text)
 end
 
 --- Puts what that process wrote in the place of `file`: only a whole article, and only while the
@@ -1107,7 +1157,12 @@ local function recover()
         if entry.was then -- `settle` was giving it another name
             local old = DIR .. "/" .. entry.was
             if not exists(path(entry)) and exists(old) then
-                if os.rename(old, path(entry)) then toberead.renamed(old, path(entry)) else entry.name = entry.was end
+                if os.rename(old, path(entry)) then
+                    pcall(ffiutil.fsyncDirectory, DIR)
+                    toberead.renamed(old, path(entry))
+                else
+                    entry.name = entry.was
+                end
             end
             entry.was, changed = nil, true
         end
@@ -1139,11 +1194,12 @@ local function start_later()
     for url, entry in pairs(found) do downloaded(url, entry) end
 end
 
---- For main.lua: "wake" after sleep or with Wi-Fi, "sleep" before sleep and at the end, "pause"
+--- For main.lua: "wake" after sleep, "connected" with Wi-Fi, "sleep" before sleep and at the end, "pause"
 --- when a page is loaded or gets its pictures.
 function M.queue(what)
     if what == "pause" then return later.pause() end
     if what == "wake" then return later.resume() end
+    if what == "connected" then return later.connected() end
     later.sleep()
     sync_unread()
 end
@@ -1177,7 +1233,7 @@ function M.page_menu(view)
         end))
     end
     dialog = ButtonDialog:new{
-        title = meta and T(_("%1\nSaved copy from %2"), meta.title, datetime.secondsToDateTime(meta.saved)) or _("This page is not saved."),
+        title = meta and T(_("%1\nSaved copy from %2"), shorten(meta.title), datetime.secondsToDateTime(meta.saved)) or _("This page is not saved."),
         title_align = "center",
         buttons = buttons,
     }
@@ -1293,9 +1349,9 @@ function M.start(functions)
     host = functions
     if next(index.data) == nil then check_index() end -- lost: else a link would be saved twice
     UIManager:nextTick(function() -- the other plugins are loaded by then
-        hook_browser()
-        local ok, err = pcall(hook_home)
-        if not ok then logger.warn("readingmode: finished articles stay on Home:", err) end
+        safely(hook_browser)
+        safely(hook_home)
+        safely(function() if toberead.fit_row() then home_changed() end end)
     end)
     later.wake(10)
     if M.started then return end
