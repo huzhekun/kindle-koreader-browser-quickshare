@@ -56,6 +56,19 @@ Build first, then copy `quickshare.koplugin` and `readingmode.koplugin` to
 
 Received files go to `/mnt/us/received`.
 
+## Links from the phone
+
+For each link the Kindle asks: **Open**, **Read later** or **Decline**. A tap outside the question declines.
+
+- **Read later** downloads the article in the background and puts it in the To Be Read collection, which
+  is also a row on SimpleUI's Home. It never turns Wi-Fi on: without it, the link waits.
+- A card without its article says **Waiting** (tried again by itself), **Blocked** (the website refuses)
+  or **Failed**. Open the last two to try again.
+- Articles you have not opened yet don't count towards the number to keep and are not removed by themselves.
+- **Finished**, after the last page, takes an article off Home. It stays in History while its
+  saved copy is kept: normally the last 30 articles you opened, and always those in favorites or another
+  collection. **Bookmark** keeps only the link.
+
 ## Good to know
 
 - With "Always available" on, anyone nearby can see the Kindle and offer it something.
@@ -71,6 +84,7 @@ cargo test                   # receiver
 
 # Plugins, with stand-ins for KOReader. Run from the folder of a KOReader for Linux.
 ./luajit /path/to/this/repo/scripts/plugin_test.lua /path/to/this/repo
+./luajit /path/to/this/repo/scripts/articleview_test.lua /path/to/this/repo
 ```
 
 `scripts/fake_phone.py` plays the phone's side of a transfer, and `scripts/check_ble.py`

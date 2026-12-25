@@ -6,6 +6,8 @@ A saved web article: one ".webarticle" file.
     site: ...
     saved: 1766600000          when it was downloaded
     length: 39012              bytes of text
+    pending: waiting           only when there is no text yet: a link to read later. "blocked" or
+                               "failed" when it is not tried again by itself
     picture: 3f...a1.img 8123  one line per picture, in order
                                (empty line)
     the text (Markdown), then the pictures one after another
@@ -22,6 +24,9 @@ local _ = require("gettext")
 
 local HEAD = 3000 -- bytes of text that a cover needs
 local MAX_COVER_PICTURE = 4 * 1024 * 1024
+
+-- Of a link without its text.
+local STATUS = { waiting = _("Waiting"), blocked = _("Blocked"), failed = _("Failed") }
 
 local Article = Document:extend{
     provider = "webarticle",
@@ -81,6 +86,7 @@ function Article.write(file, meta, text, dir, pictures, existing)
     if not f then return false end
     local head = { "url: " .. meta.url, "title: " .. meta.title, "site: " .. meta.site,
         "saved: " .. meta.saved, "length: " .. #text }
+    if meta.pending then table.insert(head, "pending: " .. meta.pending) end
     for __, p in ipairs(pictures or {}) do table.insert(head, "picture: " .. p.name .. " " .. p.size) end
     local ok = f:write(table.concat(head, "\n"), "\n\n", text) and true or false
     for __, p in ipairs(pictures or {}) do
@@ -125,6 +131,7 @@ end
 function Article:init()
     self.meta = self.read(self.file, true) or { pictures = {}, text = "" }
     self.meta.title = self.meta.title or self.file:match("([^/]+)%.%w+$") or self.file
+    self.status = self.meta.pending and (STATUS[self.meta.pending] or STATUS.waiting)
     self._document = { close = function() end, getPages = function() return 1 end }
     self.is_open, self.info.has_pages = true, true
     self:_readMetadata()
@@ -140,7 +147,7 @@ local function opening(text)
 end
 
 function Article:getDocumentProps()
-    return { title = self.meta.title, authors = self.meta.site, description = opening(self.meta.text) }
+    return { title = self.meta.title, authors = self.status or self.meta.site, description = opening(self.meta.text) }
 end
 
 --- The first picture, scaled to cover `w` by `h`.
@@ -160,6 +167,7 @@ local function first_picture(file, meta, w, h)
 end
 
 --- A title card: black strip with a globe and the site, the first picture, the title.
+--- Without the text: how things are, large enough for the small covers on Home, and the address.
 function Article:getCoverPageImage()
     local Font = require("ui/font")
     local TextBoxWidget = require("ui/widget/textboxwidget")
@@ -188,6 +196,19 @@ function Article:getCoverPageImage()
             math.floor((picture:getHeight() - band) / 2), w, band)
         picture:free()
         top = top + band
+    end
+    if self.status then
+        local size, word = 150, nil
+        repeat -- as large as fits, in any language
+            if word then word:free() end
+            size = size - 10
+            word = TextWidget:new{ text = self.status, face = Font:getFace("NotoSans-Bold.ttf", size / scale), padding = 0 }
+        until word:getSize().w <= w - 2 * pad or size <= 40
+        local dimen = word:getSize()
+        word:paintTo(card, math.floor((w - dimen.w) / 2), top + pad)
+        word:free()
+        top = top + pad + dimen.h + pad
+        card:paintRect(pad, top, w - 2 * pad, 6, black)
     end
     local size = #self.meta.title < 60 and not picture and 80 or 66
     local title = TextBoxWidget:new{ text = self.meta.title, face = Font:getFace("NotoSans-Bold.ttf", size / scale),

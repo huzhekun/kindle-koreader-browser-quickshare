@@ -8,6 +8,7 @@ local shown, queue, commands, files, settings, awake = {}, {}, {}, {}, {}, 0
 G_reader_settings = {
     isTrue = function(_, k) return settings[k] == true end, nilOrTrue = function(_, k) return settings[k] ~= false end,
     readSetting = function(_, k) return settings[k] end, saveSetting = function(_, k, v) settings[k] = v end,
+    flush = function() settings_written = (settings_written or 0) + 1 last_steps = "write" end,
 }
 local function widget(kind) return { new = function(_, o) o.kind = kind; return o end } end
 local base = { extend = function(_, o) o.__index = o; o.new = function(c, x) return setmetatable(x, c) end; return o end }
@@ -16,13 +17,14 @@ local mods = {
     ["ui/widget/buttondialog"] = widget("overlay"), ["ui/widget/infomessage"] = widget("info"),
     ["ui/widget/inputdialog"] = { new = function(_, o) o.kind = "input"; o.getInputText = function() return o.typed end; o.onShowKeyboard = function() end; return o end },
     ["ui/widget/notification"] = widget("note"), ["ui/widget/confirmbox"] = widget("confirm"),
-    device = { input = { inhibitInputUntil = function(self, how) assert(how == true); self.dropped = (self.dropped or 0) + 1 end }, isKindle = function() return true end, screen = { scaleBySize = function(_, n) return n * 2 end, getWidth = function() return 1000 end, getHeight = function() return 1500 end } }, pluginshare = {},
+    device = { input = { inhibitInputUntil = function(self, how) assert(how == 0.8 and last_steps == "show paint" or how == true); last_steps = "pause"; self.dropped = (self.dropped or 0) + 1 end }, isKindle = function() return true end, screen = { scaleBySize = function(_, n) return n * 2 end, getWidth = function() return 1000 end, getHeight = function() return 1500 end } }, pluginshare = {},
     dispatcher = { registerAction = function() end },
     ["ui/widget/container/widgetcontainer"] = base,
     ["ui/uimanager"] = {
-        show = function(_, w) table.insert(shown, w) end,
+        show = function(_, w) table.insert(shown, w) last_steps = "show" end,
         close = function(_, w) for i = #shown, 1, -1 do if shown[i] == w then table.remove(shown, i) end end end,
-        getTopmostVisibleWidget = function() return shown[#shown] end,
+        getTopmostVisibleWidget = function() return shown[#shown] end, forceRePaint = function() last_steps = last_steps .. " paint" end,
+        isWidgetShown = function(_, w) for _, s in ipairs(shown) do if s == w then return true end end return false end,
         scheduleIn = function(_, s, f) delay = s; table.insert(queue, f) end, nextTick = function(_, f) table.insert(queue, 1, f) end,
         unschedule = function(_, f) for i = #queue, 1, -1 do if queue[i] == f then table.remove(queue, i) end end end,
         preventStandby = function() awake = awake + 1 end, allowStandby = function() awake = awake - 1; assert(awake >= 0) end,
@@ -32,14 +34,16 @@ local mods = {
         dir = function(d) local names = {}; for p in pairs(files) do local n = p:match("^" .. d .. "/([^/]+)$"); if n then names[#names + 1] = n end end
             local i = 0; return function() i = i + 1; return names[i] end end,
     },
+    ["ffi/sha2"] = { md5 = function(s) local n = 7; for i = 1, #s do n = (n * 31 + s:byte(i)) % 2 ^ 40 end return "sum" .. n end },
     gettext = function(s) return s end, logger = { info = function() end, warn = function(...) warned = table.concat({ ... }, " ") end },
     socketutil = { set_timeout = function() end }, socket = { gettime = function() return 0 end },
     datastorage = { getSettingsDir = function() return "/settings" end },
     luasettings = { open = function() return { readSetting = function(_, k) return settings["places_" .. k] end, saveSetting = function(_, k, v) settings["places_" .. k] = v end, flush = function() end } end },
-    util = { shell_escape = function(a) return "'" .. table.concat(a, "' '") .. "'" end },
+    util = { shell_escape = function(a) return "'" .. table.concat(a, "' '") .. "'" end, diskUsage = function() return { available = settings.room } end },
     ["apps/reader/readerui"] = { showReader = function(_, p) table.insert(shown, { opened_file = p }) end },
 }
 for k, v in pairs(mods) do package.preload[k] = function() return v end end
+setmetatable(mods["ui/uimanager"], { __index = function(_, k) if k == "_window_stack" then local t = {} for i, w in ipairs(shown) do t[i] = { widget = w } end return t end end })
 local now = 1000
 os.time = function() return now end
 os.date = function() return "12:34" end
@@ -54,16 +58,27 @@ os.execute = function(c)
     end
     if c:find("/reader'") and files.article then files["/var/tmp/readingmode.md"] = files.article end
 end
-os.remove = function(p) files[p] = nil end
+os.remove = function(p) if p ~= stuck then files[p] = nil end end
 io.open = function(p, mode)
-    if mode and mode:find("w") then return { write = function(_, t) files[p] = t end, close = function() end } end
+    if mode and mode:find("w") then return { write = function(_, t) files[p] = t return true end, close = function() return true end } end
     local s, at = files[p], 0
-    if not s then return end
-    return { read = function() return s:sub(at + 1) end, close = function() end,
-        seek = function(_, whence, o) at = (whence == "end" and #s or 0) + (o or 0); return at end }
+    if not s or broken == "open" and mode == "r+" then return end
+    local function works(what) return mode ~= "r+" or broken ~= what end
+    return { read = function(_, n) return s:sub(at + 1, type(n) == "number" and at + n or -1) end,
+        close = function() return works("close") end, flush = function() return works("flush") end,
+        write = function(_, t) assert(mode == "r+") if works("write") then s = s:sub(1, at) .. t .. s:sub(at + #t + 1) files[p] = s return true end end,
+        seek = function(_, whence, o) if not works("seek") then return end at = (whence == "end" and #s or 0) + (o or 0); return at end }
 end
 local function ran(what) local n = 0; for _, c in ipairs(commands) do if c:find(what) then n = n + 1 end end; return n end
 local function top() return shown[#shown] or {} end
+--- Answers the question about a link: "Open", "Read later" or "Decline"; `sheet`: as SimpleUI does, closed first.
+local function answer(word, sheet)
+    local box, tap = shown[#shown], nil
+    assert(box.kind == "confirm" and box.no_ok_button and box.cancel_text == "Decline" and box.dismissable == nil, "not a question about a link")
+    if word == "Decline" then tap = box.cancel_callback end
+    for _, b in ipairs(box.other_buttons[1]) do if b.text == word then tap = b.callback end end
+    if sheet then mods["ui/uimanager"]:close(box) tap() else tap() mods["ui/uimanager"]:close(box) end
+end
 
 -- Quick Share
 local QS = dofile(dir .. "/quickshare.koplugin/main.lua")
@@ -86,20 +101,42 @@ files[OUT .. "/client.log"] = "1 ANNOUNCING"; run(2); assert(top().title:find("R
 assert(#opened == 0, "old item opened again")
 receive("link\thttps://a.example/x"); run(); assert(top().kind == "overlay", "half a line used")
 receive("?q=1\tA\tPixel\nlink\tfile:///etc/passwd\tbad\tX\nlink\thttps://b.example/\tB\tPixel\n"); run()
-assert(top().kind == "confirm" and top().text:find("from Pixel") and top().text:find("a.example/x%?q=1"))
+assert(top().kind == "confirm" and top().text:find("Link from Pixel, 1 more after it") and top().text:find("a.example/x%?q=1"))
 assert(mods.device.input.dropped == 1, "waiting taps can answer the question")
-local box = top(); box.ok_callback(); mods["ui/uimanager"]:close(box); run(2)
-assert(opened[1] == "https://a.example/x?q=1")
-assert(top().kind == "confirm" and top().text:find("b.example"), "second link not asked"); box = top(); box.cancel_callback(); mods["ui/uimanager"]:close(box); run(2)
-assert(#opened == 1 and top().page, "overlay covers the page"); table.remove(shown); run(1)
-assert(top().kind == "overlay", "overlay did not come back")
+local box; answer("Open"); run(3)
+assert(opened[1] == "https://a.example/x?q=1" and #opened == 1 and top().page, "the next question or the overlay covers the page")
+receive("link\thttps://now.example/\tB\tPixel\n"); run(); assert(top().text:find("now.example"), "a link sent while reading waits"); answer("Decline"); run(2); assert(top().page)
+table.remove(shown); run(1); assert(top().kind == "confirm" and top().text:find("Pixel\n\nb.example"), "second link not asked")
+local list = files[LIST]; answer("Decline", true); run(2)
+assert(#opened == 1 and #files[LIST] == #list and not files[LIST]:find("b.example") and files[LIST]:find("a.example") and top().kind == "overlay", "declined link still listed, or no overlay")
 receive("text\tShared text.txt\t\tPixel\n"); run()
-assert(top().kind == "confirm" and top().text:find("text from Pixel") and top().text:find("Shared text.txt"))
-box = top(); box.cancel_callback(); mods["ui/uimanager"]:close(box)
+assert(top().kind == "confirm" and top().text:find("Text from Pixel") and top().text:find("Shared text.txt"))
+files["/mnt/us/received/Shared text.txt"] = "text"; answer("Decline"); assert(not files["/mnt/us/received/Shared text.txt"] and not files[LIST]:find("Shared text"), "declined text kept")
 receive("link\thttps://long.example/\t" .. string.rep("x", 256 * 1024)); run(2)
 assert(top().kind == "overlay", "unfinished line")
-receive("\tPixel\n"); run(); box = top(); assert(box.text:find("long.example"))
-box.cancel_callback(); mods["ui/uimanager"]:close(box)
+receive("\tPixel\n"); run(); assert(top().text:find("long.example")); files[LIST] = files[LIST]:gsub("long.ex", "LONG.ex"); answer("Decline"); assert(files[LIST]:find("LONG.example"), "blanked a line that is not the same")
+-- a declined item that could not be deleted: says so
+local function said() for i, w in ipairs(shown) do if w.kind == "info" and w.text:find("could not be deleted. You can still find it") then table.remove(shown, i) return true end end end
+assert(said()); run(1)
+for _, what in ipairs{ "open", "seek", "write", "flush", "close" } do
+    receive("link\thttps://stays.example/\t\tPixel\n"); run(1); assert(top().text:find("stays.example")); broken = what; answer("Decline", what == "seek"); broken = nil; assert(said(), what .. " failed in silence"); run(1)
+end
+receive("text\tStuck.txt\t\tPixel\n"); files["/mnt/us/received/Stuck.txt"], stuck = "text", "/mnt/us/received/Stuck.txt"; run(1)
+answer("Decline"); assert(said() and files[LIST]:find("Stuck.txt"), "a text that is still there has left the list"); files[stuck], stuck = nil, nil; run(1)
+receive("text\tGone.txt\t\tPixel\n"); run(1); answer("Decline"); assert(not said() and not files[LIST]:find("Gone.txt")); run(1)
+-- a long address: where it leads stays visible, whole characters only, and the full one is opened
+local function asked(url) receive("link\t" .. url .. "\t\tPixel\n"); run(1); local t = top().text:match("\n\n(.*)$"); answer("Decline"); run(1); return t end
+local far = "https://www.news.example/caf\195\169/" .. ("\226\130\172"):rep(2000)
+local text = asked(far); assert(text == "news.example/caf\195\169/" .. ("\226\130\172"):rep(101) .. "\226\128\166", text)
+assert(asked("https://bank.example" .. ("x"):rep(300) .. "@other.example/a") == "other.example/a", "hides where it leads")
+text = asked("https://" .. ("a."):rep(200) .. "owner.example/path/" .. ("b"):rep(500)); assert(text:find("^\226\128\166.*owner%.example/path/b+\226\128\166$") and #text < 130, text)
+text = asked("https://x.example/\255\128\128\128" .. ("\128"):rep(900)); assert(#text < 30, "stray bytes")
+receive("link\t" .. far .. "\t\tPixel\n"); run(1); answer("Open"); run(3); assert(table.remove(opened) == far, "not the whole address"); table.remove(shown); run(1)
+-- read later: kept by the Reading mode plugin; without it the link stays in the list
+receive("link\thttps://later.example/\t\tPixel\n"); run(); answer("Read later"); run(1)
+assert(top().text:find("Received items") and top().text:find("later.example") and files[LIST]:find("later.example"), "link lost"); table.remove(shown); run(1)
+local kept_later = {}; fm_ui.readingmode = { readLater = function(_, what) table.insert(kept_later, what) return true end }
+receive("text\tNote.txt\t\tPixel\n"); run(1); assert(top().text:find("Text from Pixel")); answer("Read later", true); run(1); assert(kept_later[1] == "/mnt/us/received/Note.txt" and top().kind == "note" and #opened == 1); table.remove(shown); run(1)
 -- files
 files[OUT .. "/ask-0a"] = "Pixel\n1234\nbook.pdf (1 MB)\n"; run(2)
 assert(top().kind == "confirm" and top().text:find("PIN 1234") and top().text:find("book.pdf") and not top().dismissable)
@@ -194,14 +231,17 @@ do
     files[OUT .. "/client.log"] = "1 ANNOUNCING"; run(2)
     assert(button.get_label() == "Till 12:34" and button.is_active() and icon() == "nerd:E701" and top().kind == "note" and top().text:find("Ready"), "not ready")
     table.remove(shown); local before = redrawn; run(5); assert(redrawn == before and top() == home_ui, "redrawn while nothing changed")
+    -- something else closes all windows: that is no answer, and it blocks nothing
+    receive("link\thttps://zero.example/\t\tPixel\n"); run(); assert(top().text:find("zero.example")); table.remove(shown); run(2)
+    assert(top().kind == "confirm" and top().text:find("zero.example") and files[LIST]:find("zero.example"), "a closed question counts as an answer"); answer("Decline"); run(1); assert(top() == home_ui)
     -- the question comes back after sleep, and later links are asked about too
     receive("link\thttps://one.example/\t\tPixel\n"); run(); assert(top().kind == "confirm" and top().text:find("one.example"))
     table.remove(shown) -- SimpleUI closes it by itself
     fm:onSuspend(); run(2); assert(top() == home_ui and #queue == 0)
     fm:onResume(); run(1); assert(top().kind == "confirm" and top().text:find("one.example"), "question lost in sleep")
-    box = top(); box.cancel_callback(); mods["ui/uimanager"]:close(box)
+    answer("Decline")
     receive("link\thttps://two.example/\t\tPixel\n"); run(); assert(top().text:find("two.example"), "no more questions")
-    box = top(); box.cancel_callback(); mods["ui/uimanager"]:close(box); files[OUT .. "/client.log"] = "1 ANNOUNCING"; run(2)
+    answer("Decline"); files[OUT .. "/client.log"] = "1 ANNOUNCING"; run(2)
     -- Tools > Quick Share while on: the overlay, which can be closed
     menu = {}; fm:addToMainMenu(menu); menu.quickshare.callback(); run(2)
     assert(top().kind == "overlay" and top().dismissable and top().buttons[3][1].text == "Close", "no panel")
@@ -224,11 +264,43 @@ do
     os.execute = works; box.ok_callback(); run(1); assert(button.get_label() == "Starting…")
     -- a book opens: a notice; the button taken out: the overlay, also over Home
     fm:onReaderReady(); assert(top().kind == "note"); table.remove(shown)
+    -- a text kept for later is read; a file with that place in the list is not ours to take out
+    local read_now = {}; receive("file\tn.txt\t\tPixel\n"); run(1); assert(top().text:find("no longer")); table.remove(shown)
+    receive("text\tNote.txt\t\tPixel\n"); fm.ui.readingmode = { notLater = function(_, f) table.insert(read_now, f) end }
+    for _, f in ipairs{ "/mnt/us/received/n.txt", "/mnt/us/books/Note.txt", "/mnt/us/received/Note.txt" } do fm.ui.document = { file = f }; fm:onReaderReady(); table.remove(shown) end
+    fm.ui.document = nil; assert(#read_now == 1 and read_now[1] == "/mnt/us/received/Note.txt", "text read"); run(1); answer("Decline"); run(1); assert(top() == home_ui)
     local item = menu.quickshare_settings.sub_item_table[5]; assert(#menu.quickshare_settings.sub_item_table == 6 and item.checked_func())
     item.callback(); assert(#tabs == 5 and not item.checked_func()); run(2); assert(top().kind == "overlay" and not top().dismissable, "nothing on screen without the button")
     max = 5; item.callback(); assert(#tabs == 5 and top().text:find("full")); table.remove(shown); max = 6
     local other = make(); run(2); assert(#tabs == 5, "put back although the user took it out")
     other:onExit(); run(3); settings = {}
+    -- KOReader starts again: questions that nobody answered are asked once more, in their order, others never
+    local function restart()
+        fm:onExit(); fm:onCloseWidget(); run(3); shown, queue = {}, {}
+        QS = dofile(dir .. "/quickshare.koplugin/main.lua"); fm = make(); fm.ui.readingmode = { readLater = function() return true end }; run(2)
+    end
+    files[LIST] = nil; shown, queue, opened = {}, {}, {}; restart()
+    receive("link\thttps://before.example/\t\tPixel\n"); restart(); assert(#queue == 0 and top().kind == nil, "asked about an old link")
+    fm:onShowQuickShare(); for _, l in ipairs{ "no", "opened", "kept", "first", "second" } do receive("link\thttps://" .. l .. ".example/\t\tPixel\n") end run(2)
+    assert(#settings.quickshare_unanswered == 5 and last_steps ~= "write", "settings written while the question waits")
+    for _, one in ipairs(settings.quickshare_unanswered) do for _, v in pairs(one) do assert(not tostring(v):find("example"), "the address is in the settings") end end local writes = settings_written; run(3); assert(settings_written == writes, "writes the settings all the time")
+    answer("Decline"); assert(#settings.quickshare_unanswered == 4, "noted too late"); run(1); answer("Open"); run(2); assert(#opened == 1); table.remove(shown); run(2); answer("Read later"); run(2)
+    assert(shown[#shown - 1].text == "Link saved in To Be Read" and top().text:find("first.example") and #settings.quickshare_unanswered == 2)
+    restart(); assert(top().text:find("Link from Pixel, 1 more after it\n\nfirst.example") and #settings.quickshare_unanswered == 1, "not asked again")
+    -- SimpleUI's Home opens over the question at the start: the question comes back on top, once
+    shown[#shown + 1] = { covers_fullscreen = true, kind = "home" }; run(1); local count = 0 for _, w in ipairs(shown) do if w.text and w.text:find("first.example") then count = count + 1 end end
+    assert(count == 1 and top().text:find("first.example"), "the question is behind Home"); shown[#shown + 1] = { kind = "small" }; run(1); assert(top().kind == "small", "asked again over a small window"); table.remove(shown)
+    fm:onSuspend(); fm:onResume(); run(1); assert(top().text:find("first.example"), "sleep is no answer the second time either")
+    restart(); assert(top().text:find("second.example") and settings.quickshare_unanswered == nil, "asked a third time, or the other one was forgotten")
+    restart(); assert(#queue == 0 and top().kind == nil and #opened == 1, "asked for ever")
+    -- notes from before there were checksums, or damaged ones: not asked about, and gone at once
+    receive("link\thttps://earlier.example/\t\tPixel\n"); restart(); local at = files[LIST]:find("link\thttps://earlier", 1, true) - 1
+    for _, old in ipairs{ { { at = at, what = "https://earlier.example/" } }, { { at = at } }, { { sum = "x" } }, { 5 }, "x", { { at = {}, sum = {} } } } do
+        settings.quickshare_unanswered = old; restart(); assert(top().kind == nil and settings.quickshare_unanswered == nil, "old notes kept: " .. tostring(top().text) .. tostring(settings.quickshare_unanswered))
+    end
+    -- not when questions are turned off meanwhile
+    fm:onShowQuickShare(); receive("link\thttps://third.example/\t\tPixel\n"); run(2); assert(top().text:find("third.example"))
+    settings.quickshare_ask = false; restart(); assert(#queue == 0 and top().kind == nil and #opened == 1); fm:onExit(); settings = {}
 end
 print("quickshare: all checks passed")
 
@@ -432,11 +504,51 @@ os.execute = function() end; viewer.init({}); assert(seen.html == "<pre>x</pre>"
 os.execute = function(c) if c:find("--cached", 1, true) then error("helper unavailable") end end
 viewer.init({ markdown = "<img src=x>" })
 assert(seen.html == "<pre>&lt;img src=x&gt;</pre>", "raw markup in fallback")
+-- the disk in memory: too little room for pictures, or none at all; the queue makes way for a page
+do
+    local function upvalue(f, name, new)
+        for i = 1, 60 do
+            local n, value = debug.getupvalue(f, i)
+            if n == name then if new ~= nil then debug.setupvalue(f, i, new) end return value end
+        end
+        error("no " .. name)
+    end
+    local article, told = upvalue(RM.onSuspend, "article"), {}
+    local before = upvalue(article, "articles")
+    upvalue(article, "articles", { queue = function(what) told[#told + 1] = what end, swapped = function() told[#told + 1] = "swapped" end })
+    if not sub[3].checked_func() then sub[3].callback() end
+    commands, queue, started = {}, {}, 0
+    os.execute = function(c) table.insert(commands, c) output = c:match("'(/var/tmp/readingmode%.11%-%d+%.html)'") if output then files[output] = "<p>x</p>" return 512 end end
+    settings.room = 5 * 1024 * 1024 v = page() assert(told[1] == "pause" and #told == 1) run()
+    assert(started == 0 and told[2] == "swapped" and #queue == 0 and not v.readingmode_loading and seen.html == "<p>x</p>", "pictures without room")
+    settings.room = nil v = page() run() assert(started == 1 and running) v:onClose()
+    told = {} pages["https://a.example/it's"] = "<html>" settings.readingmode_default, settings.readingmode_fallback = "reader", "none"
+    os.execute = function(c) table.insert(commands, c) if c:find("--format", 1, true) then files["/var/tmp/readingmode.md"] = "# Article" end end
+    assert(get(G) == "# Article" and told[1] == "pause", "the queue goes on while a page is loaded")
+    -- a write that does not fit says nothing, or only closing the file does
+    local open = io.open
+    for _, short in ipairs{ "write", "close" } do
+        io.open = function(p, mode) if mode and mode:find("w") then files[p] = "ha" return { write = function() return short ~= "write" or nil end, close = function() return short ~= "close" or nil end } end return open(p, mode) end
+        commands = {} t, code = get(G) assert(t == "" and code:find("not saved") and ran("%-%-format") == 0 and not files["/var/tmp/readingmode.html"], "converted half a page: " .. tostring(code))
+        viewer.init({ markdown = "a < b" }) assert(seen.html == "<pre>a &lt; b</pre>" and ran("%-%-cached") == 0, "showed half a page")
+        io.open = open
+    end
+    -- for the queue: with pictures, or text only
+    local fetch_later = upvalue(RM.init, "fetch_later")
+    os.execute = function(c)
+        table.insert(commands, c)
+        if c:find("--format", 1, true) then files["/later/1/page.md"] = "# Article" else files["/later/1/page.html"] = '<img src="1a.img">' end
+    end
+    commands = {} local text, _, html = fetch_later("https://a.example/it's", "/later/1") assert(text == "# Article" and html:find("1a.img") and ran("'%-%-background'.*'/later/1'") == 1)
+    settings.room = 5 * 1024 * 1024 files["/later/1/page.html"] = nil commands = {} text, _, html = fetch_later("https://a.example/it's", "/later/1") assert(text == "# Article" and not html and ran("%-%-background") == 0, "pictures without room")
+    settings.room = nil upvalue(fetch_later, "TMP", "/var/tmp/readingmode") upvalue(article, "articles", before)
+end
 print("readingmode: all checks passed")
 
 -- Saved articles
 do
     local disk, history, places, reset, full = {}, {}, {}, {}, false
+    local hold, held = false, nil -- a process that takes a while
     local DIR = "/mnt/us/koreader/articles"
     disk[DIR] = true -- a folder
     io.open = function(p, mode)
@@ -451,27 +563,34 @@ do
         function f:lines() return function() if at >= #data then return end local line = data:match("^[^\n]*", at + 1) at = at + #line + 1 return line end end
         return f
     end
-    os.remove = function(p) disk[p] = nil end
+    local stuck -- a file that cannot be deleted
+    os.remove = function(p) if p ~= stuck then disk[p] = nil end end
     os.rename = function(a, b) if not disk[a] then return end disk[b], disk[a] = disk[a], nil return true end
     local function basename(p) return p:match("[^/]+$") end
+    local function copy(t) if type(t) ~= "table" then return t end local c = {} for k, v in pairs(t) do c[k] = copy(v) end return c end
+    local stored, list_full = nil, false -- KOReader's file of collections
+    local written = {} -- and of settings
+    local load_file = dofile dofile = function(p) if p == "/settings/collection.lua" then return stored end if p:find("^/settings/") then return written[p] end return load_file(p) end
     local modules = {
         ["document/document"] = { extend = function(_, t) return t end }, ["ffi/blitbuffer"] = {},
-        docsettings = { hasSidecarFile = function(_, p) return places[p] ~= nil end, open = function(_, p) return {
-            readSetting = function(_, k) return places[p] and places[p][k] end, saveSetting = function(_, k, v) places[p] = places[p] or {} places[p][k] = v end,
-            flush = function() return true end, purge = function() places[p] = nil end } end },
+        docsettings = { hasSidecarFile = function(_, p) return places[p] ~= nil end, open = function(_, p) local data = copy(places[p] or {}) return {
+            readSetting = function(_, k) return data[k] end, saveSetting = function(_, k, v) data[k] = v end, delSetting = function(_, k) data[k] = nil end,
+            flush = function() if not full then places[p] = copy(data) end return true end, purge = function() places[p] = nil end } end }, -- "written" on a full disk too, as KOReader's
         readhistory = { hist = history, getIndexByFile = function(_, p) for i, h in ipairs(history) do if h.file == p then return i end end end,
             addItem = function(self, p) local i = self:getIndexByFile(p) if i then table.remove(history, i) end table.insert(history, 1, { file = p, select_enabled = true }) end,
             removeItem = function(_, _, i) table.remove(history, i) end, _flush = function() end, ensureLastFile = function() end },
         datetime = { secondsToDate = tostring, secondsToDateTime = tostring },
-        readcollection = { favorite = {}, isFileInCollections = function(self, p, any) assert(any) return self.favorite[p] end, removeItem = function(self, p) self.favorite[p] = nil end },
+        readcollection = { coll = {}, coll_settings = {}, addCollection = function(self, n) self.coll[n] = {} end, write = function(self, which) assert(which["To Be Read"]) if not list_full then local t = {} for f, i in pairs(self.coll["To Be Read"] or {}) do t[#t + 1] = { file = f, order = i.order } end stored = { ["To Be Read"] = t } end self.writes = (self.writes or 0) + 1 end,
+            updateItem = function(self, a, b) for _, c in pairs(self.coll) do if c[a] then c[b], c[a] = c[a], nil c[b].file = b end end end, favorite = {}, isFileInCollections = function(self, p, any) assert(any) for _, c in pairs(self.coll) do if c[p] then return true end end return self.favorite[p] end, removeItem = function(self, p) self.favorite[p] = nil for _, c in pairs(self.coll) do c[p] = nil end end },
         ["ui/widget/booklist"] = { resetBookInfoCache = function(p) reset[basename(p)] = true end },
         ["document/documentregistry"] = { addProvider = function(self, ending, _, provider) self[ending] = provider end },
         ["ffi/util"] = { template = function(s, ...) local a = { ... } return (s:gsub("%%(%d)", function(n) return tostring(a[tonumber(n)]) end)) end, realpath = function(p) return p end,
-            fsyncOpenedFile = function() end, usleep = function() end, fsyncDirectory = function() end, runInSubProcess = function(f) f() return 5 end, isSubProcessDone = function() return true end },
+            fsyncOpenedFile = function() end, usleep = function() end, fsyncDirectory = function() end, runInSubProcess = function(f) if hold then held = f else f() end return 5 end, isSubProcessDone = function() return not held end,
+            terminateSubProcess = function() held = nil end, purgeDir = function(d) for p in pairs(disk) do if p:sub(1, #d + 1) == d .. "/" then disk[p] = nil end end end },
         ["libs/libkoreader-lfs"] = { mkdir = function(p) disk[p] = disk[p] or true end, attributes = function(p, k) local d = disk[p] if d then return k == "size" and (type(d) == "string" and #d) or k == "modification" and 7 or type(d) == "string" and "file" or "directory" end end,
             dir = function(d) local names = {} for p in pairs(disk) do if p:sub(1, #d + 1) == d .. "/" then names[#names + 1] = basename(p) end end table.sort(names) local i = 0 return function() i = i + 1 return names[i] end end },
         util = { fixUtf8 = function(s) return s end, diskUsage = function() return { available = 1e9 } end, getFriendlySize = function(n) return n .. " B" end },
-        luasettings = { open = function() return { data = {}, readSetting = function(self, k) return self.data[k] end, saveSetting = function(self, k, v) self.data[k] = v end, delSetting = function(self, k) self.data[k] = nil end, flush = function() end } end },
+        luasettings = { open = function(_, file) return { data = copy(written[file]) or {}, readSetting = function(self, k) return self.data[k] end, saveSetting = function(self, k, v) self.data[k] = v end, delSetting = function(self, k) self.data[k] = nil end, flush = function(self) if not full then written[file] = copy(self.data) end end } end },
         datastorage = { getSettingsDir = function() return "/settings" end, getFullDataDir = function() return "/mnt/us/koreader" end },
         gettext = setmetatable({ ngettext = function(a, b, n) return n == 1 and a or b end }, { __call = function(_, s) return s end }),
     }
@@ -506,7 +625,18 @@ do
         ["https://a.example/#/story/1"] = "https://a.example/#/story/1", ["https://a.example/p?ref=1&s=2"] = "https://a.example/p?ref=1&s=2", ["https://a.example/p?"] = "https://a.example/p",
     } do assert(M.address(from) == to or from:find("%?utm_medium"), from .. " -> " .. M.address(from)) end
     local ui = { webbrowser = nil }
-    M.start{ show = "/show", ui = function() return ui end, save_place = function(v) M.save_place(v, v.at or 1, 10) end }
+    local net = { up = false, busy = false, asked = {} } -- for articles to read later
+    local Loading = dofile(dir .. "/readingmode.koplugin/loading.lua")
+    local host = { show = "/show", ui = function() return ui end, save_place = function(v) M.save_place(v, v.at or 1, 10) end,
+        explain = Loading.explain, later = "/later", connected = function() return net.up end, loading = function() return net.busy end,
+        fetch = function(url, folder)
+            table.insert(net.asked, url) assert(not url:find("explode"), "boom")
+            local page = net[url] if not page then return nil, { "Reader: HTTP 404", "Jina: HTTP 404" } end
+            if type(page) == "string" and page:find("^!") then return nil, { page:sub(2) } end
+            disk[folder .. "/1a.img"] = "first"
+            return page[1], page[2] or url, '<img src="1a.img">'
+        end }
+    M.start(host)
     assert(require("document/documentregistry").webarticle.callback == M.open)
     local clock = 100 os.time = function() clock = clock + 1 return clock end
     local function read_page(url, text, at)
@@ -544,6 +674,229 @@ do
     v.scroll_widget.html_body = '<img src="1a.img">' M.swapped(v) for _ = 1, 3 do run() end
     assert(#Article.read(v.readingmode_article).pictures == 0, "saved pictures without space")
     full = true v = read_page("https://a.example/full") assert(not v.readingmode_article and not M.save_place(v, 3, 9), "saved on a full disk") full = false
+    -- the page says so, and tries again
+    full = true assert(v.readingmode_save_failed and not M.save_retry(v) and v.readingmode_save_failed, "failed save not told") M.page_menu(v) assert(top().buttons[1][1].text == "Try saving again") table.remove(shown) full = false
+    assert(M.save_retry(v) and not v.readingmode_save_failed and Article.read(v.readingmode_article).whole and history[1].file == v.readingmode_article and M.save_retry(v), "not saved the second time") M.remove(v.readingmode_article)
+    -- to be read later
+    full = false require("util").diskUsage = function() return { available = 1e9 } end
+    for p in pairs(disk) do if p:find("%.webarticle") then disk[p] = nil end end for i = #history, 1, -1 do history[i] = nil end
+    for k in pairs(places) do places[k] = nil end
+    settings.readingmode_articles = nil queue = {} for _ = 1, 3 do M.menu().sub_item_table_func()[2].callback() end
+    local coll = require("readcollection").coll
+    local function row() local t = {} for p, i in pairs(coll["To Be Read"] or {}) do assert(p == i.file) t[#t + 1] = i end table.sort(t, function(a, b) return a.order < b.order end) for i, v in ipairs(t) do t[i] = v.file:match("([^/]*) %(") end return table.concat(t, ",") end
+    local function waits(name) return Article.read(DIR .. "/" .. name .. ".webarticle", true).pending end
+    assert(M.later("ftp://x/") == false and M.later("/nowhere.txt") == false and not coll["To Be Read"])
+    full = true assert(M.later("https://a.example/one") == false, "said yes on a full disk") full = false
+    assert(M.later("https://www.a.example/one?utm_source=x") and M.later("https://a.example/two") and row() == "a.example_two,www.a.example_one", row())
+    for _ = 1, 5 do run() end assert(#net.asked == 0 and waits("a.example_two (a.example)") and #history == 0 and M.next_unread() == nil, "asked without Wi-Fi")
+    assert(M.is_pending("https://a.example/two") and not M.is_pending("https://a.example/three"))
+    -- KOReader starts again, then there is Wi-Fi; oldest first, one at a time, not while a page gets its pictures
+    net["https://www.a.example/one"], net["https://a.example/two"] = { "# First: story\n\ntext" }, { "# Second\n\ntext", "https://b.example/2?utm_medium=y" }
+    M.queue("sleep") for _ = 1, 3 do run() end assert(#queue == 0, "looks for Wi-Fi during sleep")
+    net.up, net.busy = true, true M.queue("wake") for _ = 1, 3 do run() end assert(#net.asked == 0) net.busy = false
+    run() assert(#net.asked == 1 and net.asked[1] == "https://www.a.example/one") for _ = 1, 6 do run() end
+    local two = DIR .. "/Second (b.example).webarticle"
+    assert(#net.asked == 2 and row() == "Second,First_ story" and Article.read(two).whole and #Article.read(two).pictures == 1 and not Article.read(two).pending and #history == 0, row())
+    assert(#queue == 0, "keeps looking with nothing left") for p in pairs(disk) do assert(not p:find("^/later/") and not p:find("a.example_"), p) end
+    assert(M.next_unread(two).title == "First: story" and M.next_unread().file == two and M.next_unread().site == "b.example")
+    -- opened: leaves the list, enters History; the address of the link is known
+    v = read_page("https://b.example/2", "# Second\n\ntext", 10) assert(v.readingmode_article == two and row() == "First_ story" and history[1].file == two and M.next_unread(two).title == "First: story" and M.next_unread(M.next_unread(two).file) == nil, "opened")
+    assert(M.later("https://a.example/two") == true) for _ = 1, 3 do run() end -- the short link again: found by its own address only, then recognised
+    assert(row() == "Second,First_ story" and Article.read(two).whole, row())
+    local files_left = 0 for p in pairs(disk) do if p:find("%.webarticle") then files_left = files_left + 1 end end assert(files_left == 2, "the same article twice: " .. files_left)
+    -- finished: 100 %, off the list, still in History; stays so when its last page is saved again, not when an earlier one is
+    assert(M.finish(two) and places[two].percent_finished == 1 and places[two].summary.status == "complete" and row() == "First_ story" and history[1].file == two)
+    M.save_place(v, 10, 10) assert(places[two].percent_finished == 1) M.save_place(v, 3, 10) assert(places[two].percent_finished == 0.3 and places[two].summary.status == "reading")
+    M.finish(two) M.later("https://b.example/2") assert(places[two].percent_finished == 0 and not places[two].readingmode_place and row() == "Second,First_ story", "read again")
+    M.remove(two) assert(not disk[two] and not places[two] and #history == 0 and row() == "First_ story" and M.place("https://b.example/2") == nil, "removed")
+    -- failures: gone for good is not tried again, a website that did not answer is, later and later; a crash is no end either
+    net["https://a.example/slow"] = "!Reader: timeout" net.asked = {}
+    M.later("https://a.example/gone") M.later("https://a.example/slow") M.later("https://a.example/explode") for _ = 1, 8 do run() end
+    local function times(what) local n = 0 for _, u in ipairs(net.asked) do if u:find(what) then n = n + 1 end end return n end
+    assert(times("gone") == 1 and times("slow") == 1 and times("explode") == 1, "tried again at once")
+    clock = clock + 200 for _ = 1, 6 do run() end assert(times("gone") == 1 and times("slow") == 2)
+    clock = clock + 200 for _ = 1, 4 do run() end assert(times("slow") == 2, "no longer pause") M.queue("wake") for _ = 1, 6 do run() end assert(times("slow") == 3 and times("gone") == 1)
+    shown = {} disk[DIR .. "/a.example_gone (a.example).webarticle"] = disk[DIR .. "/a.example_gone (a.example).webarticle"] or error("the link is lost")
+    -- opened while it downloads: the queue lets go of it
+    M.remove(DIR .. "/a.example_slow (a.example).webarticle") M.remove(DIR .. "/a.example_explode (a.example).webarticle")
+    net["https://a.example/now"] = { "# Now\n\ntext" } hold = true M.later("https://a.example/now") for _ = 1, 3 do run() end assert(held, "not started")
+    hold = false v = read_page("https://a.example/now", "# Now\n\ntext") assert(not held and v.readingmode_article == DIR .. "/Now (a.example).webarticle" and row() == "a.example_gone,First_ story" and history[1].file == v.readingmode_article, row())
+    -- sleep in the middle of a download: it is wanted again
+    hold = true net["https://a.example/sleep"] = { "# Sleep\n\ntext" } M.later("https://a.example/sleep") for _ = 1, 3 do run() end assert(held) M.queue("sleep") assert(not held)
+    hold = false M.queue("wake") for _ = 1, 4 do run() end assert(row():find("^Sleep,"), row())
+    -- Taken off the list and saved by the reader: stop downloading, keep the link on disk.
+    local slow = DIR .. "/a.example_slow (a.example).webarticle"
+    M.later("https://a.example/slow") coll["To Be Read"][slow] = nil require("readcollection"):write{ ["To Be Read"] = true }
+    local asks = times("slow") for _ = 1, 3 do run() end assert(disk[slow] and times("slow") == asks, "removed or still wanted")
+    M.later("https://a.example/slow") local old = coll["To Be Read"] coll["To Be Read"] = nil for _ = 1, 3 do run() end assert(disk[DIR .. "/a.example_slow (a.example).webarticle"], "link lost") coll["To Be Read"] = old
+    -- unread ones do not count towards the limit
+    settings.readingmode_articles = 10 for i = 1, 12 do net["https://u.example/" .. i] = { "# Unread " .. i .. "\n\ntext" } M.later("https://u.example/" .. i) for _ = 1, 4 do run() end end
+    for i = 1, 14 do read_page("https://c.example/" .. i, "# Story " .. i .. "\n\ntext") end
+    local unread, read = 0, 0 for p in pairs(disk) do if p:find("/Unread %d+ .*%.webarticle$") then unread = unread + 1 elseif p:find("/Story %d+ .*%.webarticle$") then read = read + 1 end end
+    assert(unread == 12 and read == 10, "limit with unread ones " .. unread .. " " .. read)
+    -- a link that waits stays as it is until its page is really saved
+    queue, net.up = {}, false local function state_of(name) return Article.read(DIR .. "/" .. name .. ".webarticle", true).pending end
+    assert(M.later("https://w.example/1") and state_of("w.example_1 (w.example)") == "waiting")
+    full = true v = read_page("https://w.example/1", "# Wait\n\ntext") assert(v.readingmode_save_failed and state_of("w.example_1 (w.example)") == "waiting" and M.is_pending("https://w.example/1") and row():find("^w.example_1,"), "a failed save lost the link")
+    full = false assert(M.save_retry(v) and v.readingmode_article == DIR .. "/Wait (w.example).webarticle" and not disk[DIR .. "/w.example_1 (w.example).webarticle"] and not row():find("w.example_1") and not row():find("Wait"), "saved, but still waiting")
+    -- finished only when that is on the disk, in both places
+    M.later("https://w.example/1") assert(row():find("^Wait,")) full = true assert(M.finish(v.readingmode_article) == false and row():find("^Wait,") and places[v.readingmode_article].summary.status ~= "complete", "finished on a full disk") full = false
+    list_full = true assert(M.finish(v.readingmode_article) == false and row():find("^Wait,"), "not taken off the list on the disk") list_full = false assert(M.finish(v.readingmode_article) == true and not row():find("Wait"))
+    assert(M.finish(v.readingmode_article) == true, "not in the list at all")
+    -- cards: waiting, blocked, failed
+    net.up, net["https://w.example/403"], net["https://w.example/503"] = true, "!Reader: HTTP 403\nJina: HTTP 403", "!Reader: HTTP 503"
+    M.later("https://w.example/403") M.later("https://w.example/404") M.later("https://w.example/503") for _ = 1, 8 do run() end
+    local blocked, gone = "w.example_403 (w.example)", "w.example_404 (w.example)" assert(state_of(blocked) == "blocked" and state_of(gone) == "failed" and state_of("w.example_503 (w.example)") == "waiting", "cards")
+    assert(M.later("https://w.example/403") and state_of(blocked) == "waiting", "wanted again") for _ = 1, 5 do run() end assert(state_of(blocked) == "blocked")
+    net.asked = {} assert(M.is_pending("https://w.example/403", "Reader: HTTP 403") == DIR .. "/" .. blocked .. ".webarticle" and M.is_pending("https://w.example/503", "Reader: HTTP 403")) for _ = 1, 5 do run() end
+    assert(state_of("w.example_503 (w.example)") == "blocked" and #net.asked == 0) assert(M.is_pending("https://w.example/503") and state_of("w.example_503 (w.example)") == "waiting", "timeout after a refusal")
+    assert(M.later("https://w.example/keep", "Reader: HTTP 403") and state_of("w.example_keep (w.example)") == "blocked" and row():find("^w.example_keep,")) for _ = 1, 5 do run() end for _, u in ipairs(net.asked) do assert(not u:find("keep"), "downloaded by itself") end
+    -- a page that could not be loaded: what is offered
+    local kept, why, there = {}, nil, false local Web = { handleFetchError = function() error("the browser's own message") end } Web.__index = Web
+    function Web:runWhenReachable(_, action) action() end function Web:openDirectUrl(url) self:runWhenReachable(url, function() Loading.failed(url, why) self:handleFetchError(why) end) end
+    local web = setmetatable({}, Web) queue, shown = {}, {} Loading.start({ later = function(u, w) kept = { u, w } return true end, pending = function() return there end, remove = function() end }, function() return web end) run()
+    local function offers(reason) why, shown = reason, {} web:openDirectUrl("https://a.example/x") local words = {} for _, b in ipairs((top().other_buttons or { {} })[1]) do words[#words + 1] = b.text end return table.concat(words, ",") .. " " .. top().text end
+    assert(offers("Reader: timeout"):find("^Read later,Try again ") and not top().text:find("yourself")) top().other_buttons[1][1].callback() assert(kept[1] == "https://a.example/x" and kept[2] == nil and top().text == "Link saved in To Be Read")
+    assert(offers("Reader: HTTP 403\nJina: HTTP 403"):find("^Keep link,Try again .*does not allow.*try again yourself")) top().other_buttons[1][1].callback() assert(kept[2]:find("403"))
+    assert(offers("Reader: HTTP 404"):find("^Try again .*no longer there") and not top().text:find("keep"))
+    there = "/f" assert(offers("Reader: HTTP 403"):find("^Try again .*It stays in To Be Read. You will have to")) assert(offers("Reader: timeout"):find("It stays in To Be Read.$")) assert(offers("Reader: HTTP 404"):find("^Remove,Try again "))
+    -- reasons in plain words: text, again, useless
+    for why, is in pairs{ ["Reader: HTTP/1.1 404 Not Found\nJina: HTTP 404"] = "no longer there.*false true", ["Reader: HTTP 403\nJina: HTTP 403"] = "does not allow.*false false true", ["Reader: timeout\nJina: host not found"] = "did not answer.*true false",
+        ["Reader: HTTP 503"] = "problem.*true false", ["Reader: no article found\nJina: Jina answered HTTP/1.1 429"] = "no text.*true false", ["Reader: not a web page"] = "not a web page.*false true", ["Jina: Jina answered HTTP/1.1 422"] = "online reader.*false false false" } do
+        local text, again, useless, refused = Loading.explain(why) local all = text .. " " .. tostring(again) .. " " .. tostring(useless) .. " " .. tostring(refused) assert(all:find(is), why .. " -> " .. all)
+    end
+    -- KOReader's store of cards is locked by the process that makes them: no error, and the card comes later
+    local store, locked, made = { subprocesses_pids = {} }, true, {}
+    local function open() if store.db_conn then return assert(store.ready, "a half opened store was used") end store.db_conn = true if locked then error("database is locked") end store.ready = true end
+    function store:closeDbConnection() store.db_conn, store.ready = nil, nil end function store:deleteBookInfo(f) open() made[f] = nil end
+    function store:getBookInfo(f) open() return made[f] and { has_cover = "Y", in_progress = 0 } end function store:extractInBackground(files) open() made[files[1].filepath] = true return true end
+    package.loaded.bookinfomanager, queue = store, {} net.up, net["https://w.example/lock"] = false, nil
+    v = read_page("https://w.example/lock", "# Locked\n\ntext") local file = DIR .. "/Locked (w.example).webarticle" assert(disk[file] and not made[file])
+    assert(M.later("https://w.example/lock2")) run() locked = false for _ = 1, 8 do run() end assert(made[file] and made[DIR .. "/w.example_lock2 (w.example).webarticle"], "no card after the lock")
+    locked = true store:closeDbConnection() M.remove(file) M.remove(DIR .. "/w.example_lock2 (w.example).webarticle") assert(not disk[file], "not removed while locked") for _ = 1, 60 do run() end assert(#queue <= 1, "tries for ever") package.loaded.bookinfomanager = nil
+    for i = #history, 1, -1 do history[i] = nil end queue = {}
+    -- KOReader is stopped, at any moment, and starts again: nothing is lost
+    for p in pairs(disk) do if p:find("%.webarticle") then disk[p] = nil end end for k in pairs(places) do places[k] = nil end
+    for p in pairs(net) do if p:find("^https") then net[p] = nil end end net.up, hold, held, settings.readingmode_articles, shown = false, false, nil, 10, {}
+    require("readcollection").coll = {} coll = require("readcollection").coll stored, written["/settings/readingmode_articles.lua"] = nil, nil
+    local function restart()
+        queue, held = {}, nil coll = {} require("readcollection").coll = coll -- the list drops files that are not there
+        if stored then coll["To Be Read"] = {} for _, item in ipairs(stored["To Be Read"]) do if disk[item.file] then coll["To Be Read"][item.file] = { file = item.file, order = item.order } end end end
+        M = dofile(dir .. "/readingmode.koplugin/articles.lua") M.start(host)
+    end
+    local function name(s) return DIR .. "/" .. s .. ".webarticle" end
+    local function index() return written["/settings/readingmode_articles.lua"] end
+    local function parts() local t = {} for p in pairs(disk) do if p:find("%.part$") then t[#t + 1] = p end end return t end
+    local function listed(f) for _, i in ipairs(stored["To Be Read"]) do if i.file == f then return true end end return false end
+    local function count(what) local n = 0 for p in pairs(disk) do if p:find("%.webarticle$") and p:find(what) then n = n + 1 end end return n end
+    restart()
+    -- the list is lost, or one of its files: put back in the same order, whatever the limit
+    net.up = true for i = 1, 12 do net["https://r.example/" .. i] = { "# R" .. i .. "\n\ntext" } assert(M.later("https://r.example/" .. i)) for _ = 1, 4 do run() end end
+    net.up = false assert(M.later("https://r.example/link")) local all = row() assert(all:find("^r.example_link,R12,R11,") and count("") == 13, all)
+    assert(index()["https://r.example/3"].unread and index()["https://r.example/link"].unread, "not in the index")
+    stored = nil restart() assert(row() == all and count("") == 13 and listed(name("R3 (r.example)")), "the list lost: " .. row())
+    for i, item in ipairs(stored["To Be Read"]) do if item.file == name("R3 (r.example)") then table.remove(stored["To Be Read"], i) break end end
+    restart() assert(row():find("^R3,") and count("") == 13, "one file lost: " .. row())
+    for i = 1, 14 do read_page("https://s.example/" .. i, "# S" .. i .. "\n\ntext") end assert(count("/R%d") == 12 and count("/S%d") == 10 and count("link") == 1, "unread ones removed")
+    -- A partially reloaded list, or a completely lost list, can't discard unread copies.
+    coll["To Be Read"] = { [name("R12 (r.example)")] = coll["To Be Read"][name("R12 (r.example)")] }
+    for _ = 1, 4 do run() end read_page("https://s.example/15", "# S15\n\ntext")
+    assert(count("/R%d") == 12 and count("/S%d") == 10 and count("link") == 1, "removed from a partial list")
+    coll["To Be Read"] = nil read_page("https://s.example/16", "# S16\n\ntext") assert(count("/R%d") == 12 and count("/S%d") == 10 and count("link") == 1, "removed without a list")
+    restart() assert(select(2, row():gsub(",", "")) == 12, "not repaired: " .. row())
+    -- taken off by the reader: stays off
+    coll["To Be Read"][name("R5 (r.example)")] = nil require("readcollection"):write{ ["To Be Read"] = true }
+    M.queue("sleep") assert(index()["https://r.example/5"].unlisted and index()["https://r.example/5"].unread)
+    restart() read_page("https://s.example/17", "# S17\n\ntext")
+    assert(not row():find("R5") and disk[name("R5 (r.example)")], "unlisted article came back or was evicted")
+    -- opened or finished: also not unread in the index
+    read_page("https://r.example/6", "# R6\n\ntext") assert(M.finish(name("R7 (r.example)")) and M.remove(name("R8 (r.example)")) == true) stored = nil restart()
+    assert(not row():find("R[5678]") and row():find("R9") and not index()["https://r.example/6"].unread and not index()["https://r.example/7"].unread and not index()["https://r.example/8"], row())
+    -- the list could not be written: a link is safe in the index, for a file there is only the list
+    list_full = true assert(M.later("https://r.example/short") and not listed(name("r.example_short (r.example)"))) disk["/book.epub"] = "x" assert(M.later("/book.epub") == false and not row():find("book")) list_full = false
+    restart() assert(row():find("^r.example_short,") and listed(name("r.example_short (r.example)")), "a short write lost a link: " .. row())
+    -- the other way round: the list can be written and the index not
+    full = true assert(M.later("https://r.example/6") == false and M.later("https://r.example/none") == false) full = false assert(not row():find("R6") and not row():find("none") and count("none") == 0, row())
+    -- stopped while an article gets its name: before and after the file had it, the list still has the old one
+    for _, moved in ipairs{ false, true } do
+        local url, old, new = "https://n.example/" .. tostring(moved), name("n.example_" .. tostring(moved) .. " (n.example)"), name("N" .. tostring(moved) .. " (n.example)")
+        assert(M.later(url)) local rename = os.rename
+        os.rename = function(a, b) if a ~= old then return rename(a, b) end if moved then rename(a, b) end error("power off") end
+        assert(not pcall(read_page, url, "# N" .. tostring(moved) .. "\n\ntext")) os.rename = rename
+        assert(index()[url].was and listed(old)) restart()
+        assert(disk[new] and not disk[old] and listed(new) and not listed(old) and row():find("N" .. tostring(moved)) and not index()[url].was and index()[url].unread, "a rename was lost: " .. row())
+        assert(M.place(url) == nil and M.next_unread().file == new)
+    end
+    -- stopped after the text was put in place, before anything else
+    M.later("https://n.example/late") assert(Article.write(name("n.example_late (n.example)"), { url = "https://n.example/late", title = "Late", site = "n.example", saved = 1 }, "text")) restart()
+    assert(row():find("^Late,") and disk[name("Late (n.example)")] and listed(name("Late (n.example)")), row())
+
+    -- two articles with one title: the second gets the name of the first after that was removed, and Back shows the first
+    local page = { markdown = "# Same\n\nfirst", readingmode_article = name("Same (t.example)"), readingmode_meta = { url = "https://t.example/1", title = "Same", site = "t.example", saved = 1 } }
+    read_page("https://t.example/1", page.markdown) assert(disk[page.readingmode_article]) M.remove(page.readingmode_article)
+    read_page("https://t.example/2", "# Same\n\nsecond", 7) assert(M.place("https://t.example/2").page == 7 and Article.read(page.readingmode_article).text == "# Same\n\nsecond")
+    assert(not M.remove(page.readingmode_article, false, "https://t.example/1") and not M.finish(page.readingmode_article, "https://t.example/1"))
+    assert(not M.save_place({ readingmode_article = page.readingmode_article, readingmode_url = "https://t.example/1" }, 1, 1))
+    v = { readingmode_url = "https://t.example/1", markdown = page.markdown, scroll_widget = { html_body = "" }, at = 2 } M.opened(v, page) assert(not v.readingmode_article, "bound to the file of another page") for _ = 1, 3 do run() end
+    assert(v.readingmode_article == name("Same (t.example) 2") and Article.read(page.readingmode_article).text == "# Same\n\nsecond" and M.place("https://t.example/2").page == 7 and M.place("https://t.example/1").page == 2, "wrote in the file of another page")
+    -- two addresses for one file, from an older version: the file stays, for the address in it
+    index()["https://t.example/1"].name = index()["https://t.example/2"].name restart() for _ = 1, 3 do read_page("https://t.example/3", "# Third\n\ntext") end
+    assert(Article.read(page.readingmode_article).text == "# Same\n\nsecond" and index()["https://t.example/2"].name == "Same (t.example).webarticle" and index()["https://t.example/1"].name == "Same (t.example) 2.webarticle", "removed for its double")
+    index()["https://t.example/4"] = { name = "Same (t.example).webarticle", time = 1 } restart()
+    assert(M.later("https://t.example/4") and waits("t.example_4 (t.example)") == "waiting" and row():find("^t.example_4,") and not row():find("Same") and Article.read(page.readingmode_article).text == "# Same\n\nsecond", "the file of another page to be read later")
+    M.remove(page.readingmode_article) assert(disk[name("Same (t.example) 2")])
+
+    -- a process for each download: it lives on after KOReader was killed
+    for u, e in pairs(index()) do if e.pending then M.remove(DIR .. "/" .. e.name) end end
+    net.up, hold, net.asked = true, true, {} net["https://p.example/1"] = { "# P1\n\n" .. ("long "):rep(50) } M.later("https://p.example/1") for _ = 1, 3 do run() end
+    local survivor = assert(held, "no download") disk[DIR .. "/later-9-9-9.part"], disk[DIR .. "/later-9-9-9.part.part"], disk["/later/9-9-9/1a.img"] = "half", "half", "x" restart()
+    assert(#parts() == 0 and not disk["/later/9-9-9/1a.img"] and waits("p.example_1 (p.example)") == "waiting", "leftovers") for _ = 1, 3 do run() end assert(held and held ~= survivor, "not wanted any more")
+    survivor() local theirs = parts() assert(#theirs == 1 and waits("p.example_1 (p.example)") == "waiting", "wrote over a file that is not its own")
+    held() assert(#parts() == 2) read_page("https://t.example/3", "# Third\n\ntext") local mine = parts() assert(#mine == 1 and mine[1] ~= theirs[1], "tidied the file of a running download")
+    disk[mine[1]] = disk[mine[1]]:sub(1, -200) held = nil run() assert(waits("p.example_1 (p.example)") == "waiting" and #parts() == 0, "took a cut file")
+    -- complete, but not put in place yet when the device goes to sleep: not downloaded again
+    M.queue("wake") for _ = 1, 3 do run() end held() M.queue("sleep") assert(Article.read(name("p.example_1 (p.example)")).whole and #parts() == 0, "thrown away")
+    net.asked, hold = {}, false M.queue("wake") for _ = 1, 3 do run() end assert(#net.asked == 0 and disk[name("P1 (p.example)")] and row():find("^P1,"), "downloaded twice")
+    -- the link was removed while it came, or its file is gone: nothing appears, nothing fails
+    hold = true net["https://p.example/2"] = { "# P2\n\ntext" } M.later("https://p.example/2") for _ = 1, 3 do run() end held() M.remove(name("p.example_2 (p.example)")) held = nil for _ = 1, 3 do run() end assert(count("[pP]2") + count("example_2") == 0 and #parts() == 0)
+    M.later("https://p.example/2") for _ = 1, 3 do run() end held() held = nil
+    coll["To Be Read"][name("p.example_2 (p.example)")] = nil require("readcollection"):write{ ["To Be Read"] = true }
+    for _ = 1, 3 do run() end assert(waits("p.example_2 (p.example)") == "waiting" and not disk[name("P2 (p.example)")] and #parts() == 0, "published a link removed from the collection")
+    M.later("https://p.example/2") for _ = 1, 3 do run() end held() disk[name("p.example_2 (p.example)")] = nil held = nil for _ = 1, 3 do run() end assert(#parts() == 0) M.remove(name("p.example_2 (p.example)"))
+    local read = Article.read assert(read("/gone") == nil and M.open("/gone.webarticle") == false)
+    -- a page is loaded meanwhile: the download makes room, and goes on afterwards
+    net["https://p.example/3"] = { "# P3\n\ntext" } M.later("https://p.example/3") for _ = 1, 3 do run() end assert(held) net.busy = true M.queue("pause") assert(not held and #parts() == 0) run() run() assert(not held, "two at once")
+    net.busy = false for _ = 1, 2 do run() end assert(held, "not started again") hold = false held() held = nil run() assert(row():find("^P3,"), row())
+    -- a reason nobody knows: five times
+    host.explain = function(why) return why, "perhaps" end net["https://p.example/odd"], net.asked = "!odd", {} M.later("https://p.example/odd")
+    for _ = 1, 12 do clock = clock + 1e5 for _ = 1, 4 do run() end end assert(times("odd") == 5 and #queue == 0 and waits("p.example_odd (p.example)") == "failed", "tries for ever: " .. times("odd")) host.explain = Loading.explain M.remove(name("p.example_odd (p.example)"))
+
+    -- a fresh copy with another text cannot be written: the old one stays, and the page says so
+    v = read_page("https://q.example/1", "# Q\n\nold", 5) file = v.readingmode_article full = true
+    v = read_page("https://q.example/1", "# Q\n\nnew") assert(not v.readingmode_article and v.readingmode_save_failed and Article.read(file).text == "# Q\n\nold" and M.place("https://q.example/1").page == 5, "old copy lost")
+    assert(not M.save_retry(v)) full = false assert(M.save_retry(v) and v.readingmode_article == file and Article.read(file).text == "# Q\n\nnew" and not v.readingmode_save_failed)
+    -- its pictures come after the text
+    disk["/show/1a.img"] = "first" v = { readingmode_url = "https://q.example/1", markdown = "# Q\n\nnewer", scroll_widget = { html_body = '<img src="1a.img">' } } hold = true M.opened(v, {}) run()
+    assert(held and Article.read(file).text == "# Q\n\nnewer" and #Article.read(file).pictures == 0) held() held, hold = nil, false run() assert(#Article.read(file).pictures == 1)
+    -- cannot be deleted: everything about it stays
+    stuck, shown = file, {} assert(M.remove(file) == false and disk[file] and places[file] and index()["https://q.example/1"] and require("readhistory"):getIndexByFile(file) and #shown == 0, "forgot a file that is there")
+    assert(M.remove(file, true) == false and top().text:find("Couldn't remove")) stuck = nil assert(M.remove(file) == true and not disk[file] and not places[file] and not index()["https://q.example/1"])
+    -- a short link leads to an article that was finished: that one is unread again, from the beginning; by the queue and by opening it
+    file = read_page("https://q.example/end", "# End\n\ntext", 9).readingmode_article
+    for i, way in ipairs{ "queue", "open" } do
+        assert(M.finish(file) and places[file].percent_finished == 1) local short = "https://sh.example/" .. i net[short], net.up = { "# End\n\ntext", "https://q.example/end" }, way == "queue"
+        assert(M.later(short)) for _ = 1, 4 do run() end
+        if way == "open" then -- the text is there, but KOReader slept before it was filed
+            local link = name("sh.example_2 (sh.example)") assert(Article.write(link, { url = "https://q.example/end", title = "End", site = "q.example", saved = 1 }, "# End\n\ntext"))
+            local got ui.webbrowser = { showMarkdownPage = function(self, p) got = p self.markdown_viewer = {} end } assert(M.open(link)) ui.webbrowser = nil
+            assert(got.readingmode_article == file and got.readingmode_meta.url == "https://q.example/end", "opened a file that is gone")
+        end
+        assert(places[file].percent_finished == 0 and places[file].summary.status == "reading" and not places[file].readingmode_place and index()["https://q.example/end"].unread and row():find("^End,") and count("sh.example") == 0 and count("/End") == 1, way .. ": " .. row())
+    end
+    -- names and addresses
+    assert(M.later("HTTPS://[2001:db8::1]:8080/" .. ("x"):rep(400)) and row():find("^2001_db8") or row():find("^%[2001_db8"), row()) for p in pairs(disk) do assert(not basename(p):find('[:*?"<>|]') and #basename(p) + 5 <= 255, p) end
+    v = read_page("https://" .. ("long."):rep(40) .. "example/1", "# " .. ("\195\169"):rep(80) .. "\n\ntext") assert(v.readingmode_article and #basename(v.readingmode_article) + 5 <= 255)
+    for i = #history, 1, -1 do history[i] = nil end queue = {}
     -- the last book is a book
     table.insert(history, { file = "/b.epub", select_enabled = true }) settings.lastfile = history[1].file
     require("readhistory"):ensureLastFile() assert(settings.lastfile == "/b.epub", "last book")

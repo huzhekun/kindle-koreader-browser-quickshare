@@ -472,7 +472,8 @@ impl Session {
     /// Kinds: link, file (the user was asked first), text (nobody was asked).
     fn note(&mut self, kind: &str, what: &str, title: &str) -> Res<()> {
         let title: String = title.chars().map(|c| if hidden(c) { ' ' } else { c }).collect();
-        log(&format!("RECEIVED {kind} {what}"));
+        // Not what: a declined link must not be left in the log.
+        log(&format!("RECEIVED {kind}"));
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let mut inbox = File::options().create(true).append(true).open(self.dir.join("inbox.tsv")).map_err(|e| e.to_string())?;
         inbox.write_all(format!("{kind}\t{what}\t{title}\t{}\n", self.sender).as_bytes()).and_then(|_| inbox.sync_all()).map_err(|e| e.to_string())

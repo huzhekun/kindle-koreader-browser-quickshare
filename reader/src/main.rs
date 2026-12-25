@@ -144,9 +144,30 @@ fn literal(s: &str) -> String {
     out
 }
 
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Is `title` the heading, or the heading and the site's name ("Heading | Site")?
+fn repeats(title: &str, heading: &str) -> bool {
+    title.strip_prefix(heading).is_some_and(|rest| {
+        rest.is_empty() || [" - ", " | ", " \u{2013} ", " \u{2014} ", " \u{b7} "].iter().any(|s| rest.starts_with(s))
+    })
+}
+
 fn whole_page(html: &str, base: Option<&str>) -> Option<String> {
     let doc = Document::from(html);
-    let title = literal(&doc.select("title").first().text());
+    let mut title = one_line(&doc.select("title").first().text());
+    // The title goes on top, so the page's own copy of it is left out.
+    for h in doc.select("h1").iter() {
+        let own = one_line(&h.text());
+        if !own.is_empty() && h.select("img").is_empty() && repeats(&title, &own) {
+            title = own; // without the site's name
+            h.remove();
+            break;
+        }
+    }
+    let title = literal(&title);
     let body = to_markdown(doc.root(), base);
     let title = if title.is_empty() { title } else { format!("# {title}\n\n") };
     // Pages built by scripts have next to no text of their own.
@@ -429,6 +450,23 @@ mod tests {
                 assert!(page.contains("<em>[author](file:b) &lt;img&gt; # heading</em>"));
             }
         }
+    }
+
+    #[test]
+    fn whole_page_shows_its_title_once() {
+        let page = |title: &str, h1: &str| {
+            let html = format!("<title>{title}</title><p>Menu</p><h1>{h1}</h1><p>{}</p>", "word ".repeat(150));
+            whole_page(&html, None).unwrap()
+        };
+        for title in ["Brief", " Brief\n", "Brief | Site", "Brief \u{2014} Site"] {
+            let md = page(title, "Brief");
+            assert!(md.starts_with("# Brief\n\n") && md.matches("Brief").count() == 1, "{md}");
+        }
+        for (title, h1) in [("Briefing", "Brief"), ("Site", "Brief")] {
+            let md = page(title, h1);
+            assert!(md.starts_with(&format!("# {title}\n")) && md.contains("# Brief\n"), "{md}");
+        }
+        assert!(page("Brief", "<img src='https://a.example/x.png'>Brief").contains("x.png"));
     }
 
     #[test]

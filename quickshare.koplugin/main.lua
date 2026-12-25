@@ -6,6 +6,8 @@ Bluetooth.
   for 10 minutes or until stopped.
 * Settings > Quick Share can keep it available whenever KOReader runs, and
   decides whether to ask before opening links and receiving files.
+* A link or text can be opened, kept in To Be Read (by the Reading mode plugin),
+  or declined.
 
 The work is done by bt-run.sh and kindle-quickshare next to this file. They
 append one line per item to INBOX/inbox.tsv, and ask about files through
@@ -28,6 +30,7 @@ local PluginShare = require("pluginshare")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
+local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 
 if not Device:isKindle() then
@@ -41,6 +44,7 @@ local LIST = INBOX .. "/inbox.tsv"
 local POLL, POLL_PHONE = 2, 0.3 -- seconds, normally and while a phone is connected
 local SHOWN = 12 -- items in the list
 local WAITING = 20 -- links to ask about; more are only listed
+local TAP_PAUSE = 0.8 -- seconds a new question ignores taps
 local TRIES, PAUSE = 3, 300 -- failed starts in a row before waiting, and how long
 
 -- Shared by the file browser's and the reader's copy of the plugin.
@@ -60,12 +64,15 @@ local state = {
     overlay = nil, overlay_text = nil,
     links = {}, prompt = nil, -- links and texts to open, and the question on screen
     asked = nil,       -- the item that question is about
+    window = nil,      -- what shows that question: SimpleUI has its own window for it
+    behind = nil,      -- what a link was opened over
     panel = false,     -- the overlay was asked for although there is a button
     problem = nil,     -- why it could not start
     greet = false,     -- say how to send once ready
     drawn = nil,       -- what the button showed last
     files = {},        -- to open once everything has arrived
     receiving = false, -- files are on their way
+    noted = "",        -- the unanswered questions in the settings
     questions = {},    -- file questions on screen, by id
 }
 
@@ -100,6 +107,7 @@ local function read(path)
 end
 
 --- Reads complete lines from `offset` on; returns the items and the new offset.
+--- An item knows its line, so that it can be taken out of the list.
 local function items_since(offset)
     local f = io.open(LIST, "r")
     if not f then return {}, 0 end
@@ -117,18 +125,81 @@ local function items_since(offset)
         local kind, what, rest = line:match("^(%a+)\t([^\t]*)\t(.*)$")
         if (kind == "link" and what:match("^[Hh][Tt][Tt][Pp][Ss]?://"))
             or ((kind == "file" or kind == "text") and what ~= "" and not what:find("/", 1, true)) then
-            table.insert(items, { kind = kind, what = what, sender = rest:match("\t([^\t]+)$") or _("a phone") })
+            table.insert(items, { kind = kind, what = what, sender = rest:match("\t([^\t]+)$") or _("a phone"),
+                line = line, at = offset + stop - 1 - #line })
         end
     end
     return items, offset + used
+end
+
+--- Deletes a declined text, and takes the item out of the list. Its line becomes spaces,
+--- because the receiver may be adding to the file. False when it is still in the list.
+local function forget(item)
+    local function delete_text()
+        local path = INBOX .. "/" .. item.what
+        if item.kind == "text" then os.remove(path) end
+        return item.kind ~= "text" or not lfs.attributes(path)
+    end
+    if not lfs.attributes(LIST) then return delete_text() end
+    local f = io.open(LIST, "r+")
+    if not f then return false end
+    local blank = (" "):rep(#item.line)
+    local line = f:seek("set", item.at) and f:read(#item.line)
+    local done = (line == item.line or line == blank) and delete_text()
+    if done and line ~= blank then
+        done = f:seek("set", item.at) and f:write(blank) and f:flush()
+    end
+    -- Close it in any case. A full disk may show only here.
+    return f:close() and done and true or false
+end
+
+--- Notes the questions nobody has answered, to ask them again after a restart of KOReader.
+--- Only once: not those that have been asked again already. The settings get a checksum
+--- of each: what is declined later must not be left there, or in their backup.
+local function remember()
+    local open, places = {}, {}
+    local function add(item)
+        if item.approved or item.asked_again or #open == WAITING then return end
+        item.sum = item.sum or md5(item.line)
+        table.insert(open, { at = item.at, sum = item.sum })
+        table.insert(places, item.at)
+    end
+    if ask() then
+        if state.asked then add(state.asked) end
+        for __, item in ipairs(state.links) do add(item) end
+    end
+    places = table.concat(places, " ")
+    if places == state.noted then return end
+    state.noted = places
+    G_reader_settings:saveSetting("quickshare_unanswered", #open > 0 and open or nil)
+    G_reader_settings:flush()
 end
 
 local function say(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
 end
 
+--- At most `most` characters of a text, never half of one. "…" stands for the rest: the end,
+--- or with `from_end` the beginning.
+local function shorten(text, most, from_end)
+    local chars = {}
+    for char in text:gsub("%c", " "):gmatch("[%z\1-\127\194-\244][\128-\191]?[\128-\191]?[\128-\191]?") do
+        chars[#chars + 1] = char
+    end
+    if #chars <= most then return table.concat(chars) end
+    if from_end then return "…" .. table.concat(chars, "", #chars - most + 2) end
+    return table.concat(chars, "", 1, most - 1) .. "…"
+end
+
+--- A file's name, or where a link leads. Not all of a long address: that would push the answers
+--- off the screen.
 local function label(item)
-    return (item.what:gsub("^%a+://", ""):gsub("^www%.", ""))
+    if item.kind ~= "link" then return shorten(item.what, 120) end
+    local site, rest = item.what:match("^%a+://([^/?#]*)(.*)$")
+    -- "https://bank.example@other.example" leads to other.example. And of a long name,
+    -- the end says whose site it is.
+    site = site:gsub("^.*@", ""):gsub("^www%.", "")
+    return shorten(shorten(site, 60, true) .. rest, 120)
 end
 
 -- State for the button ------------------------------------------------------
@@ -259,9 +330,74 @@ end
 
 --- Shows a question. Taps meant for what was there before must not answer it:
 --- SimpleUI's version of ConfirmBox ignores flush_events_on_show.
+--- Returns the window it is in: SimpleUI shows one of its own instead of `box`.
 local function show_question(box)
     UIManager:show(box)
-    Device.input:inhibitInputUntil(true)
+    -- The pause counts from when the question can be seen.
+    UIManager:forceRePaint()
+    Device.input:inhibitInputUntil(TAP_PAUSE)
+    for i = #UIManager._window_stack, 1, -1 do
+        local widget = UIManager._window_stack[i].widget
+        if not widget.toast and not widget.invisible then return widget end
+    end
+end
+
+--- Whether the page opened from a question, or the message that it failed, is gone.
+local function back_from_page()
+    local top = UIManager:getTopmostVisibleWidget()
+    return not state.behind or state.overlay or top == state.behind or state.plugin:inFront()
+end
+
+--- The next link to handle. Those that waited when another one was opened are
+--- not asked about over that page; a link sent while reading is.
+local function next_link()
+    local back = back_from_page()
+    if back then state.behind = nil end
+    for i, item in ipairs(state.links) do
+        if back or not item.waits then return table.remove(state.links, i) end
+    end
+end
+
+--- Asks what to do with a link or text.
+local function ask_about(item)
+    local function done()
+        state.prompt, state.window, state.asked = nil, nil, nil
+        remember()
+    end
+    local from = string.format(item.kind == "link" and _("Link from %s") or _("Text from %s"), item.sender)
+    if #state.links > 0 then from = string.format(_("%s, %d more after it"), from, #state.links) end
+    state.asked, item.asked_again = item, item.old
+    remember() -- writing takes a moment: not while the question already waits for a tap
+    state.prompt = ConfirmBox:new{
+        text = from .. "\n\n" .. label(item),
+        no_ok_button = true,
+        cancel_text = _("Decline"),
+        -- Also for a tap outside the question.
+        cancel_callback = function()
+            done()
+            if not forget(item) then
+                say(_("This could not be deleted. You can still find it in Settings → Quick Share → Received items."))
+            end
+        end,
+        other_buttons_first = true,
+        other_buttons = {{
+            { text = _("Read later"), callback = function()
+                done()
+                UIManager:nextTick(function() if state.plugin then state.plugin:readLater(item) end end)
+            end },
+            { text = _("Open"), callback = function()
+                done()
+                item.approved, item.waits = true, nil
+                for __, other in ipairs(state.links) do other.waits = true end
+                table.insert(state.links, 1, item)
+                UIManager:nextTick(function()
+                    if state.plugin and not state.suspended then state.plugin:wake() end
+                end)
+            end },
+        }},
+        flush_events_on_show = true,
+    }
+    state.window = show_question(state.prompt)
 end
 
 --- Opens at most one thing, since that can replace the copy of the plugin.
@@ -283,36 +419,33 @@ local function open_next()
         end
         return
     end
-    local item = table.remove(state.links, 1)
+    local item = next_link()
     if not item then return end
+    if item.approved then state.behind = UIManager:getTopmostVisibleWidget() end
     if item.approved or not ask() then return state.plugin:open(item) end
-    local function done() state.prompt, state.asked = nil, nil end
-    state.asked = item
-    state.prompt = ConfirmBox:new{
-        text = string.format(item.kind == "link" and _("Open this link from %s?") or _("Open this text from %s?"), item.sender) .. "\n\n" .. label(item),
-        ok_text = _("Open"),
-        cancel_text = _("Later"),
-        flush_events_on_show = true,
-        ok_callback = function()
-            done()
-            item.approved = true
-            table.insert(state.links, 1, item)
-            UIManager:nextTick(function()
-                if state.plugin and not state.suspended then state.plugin:wake() end
-            end)
-        end,
-        cancel_callback = done,
-    }
-    show_question(state.prompt)
+    ask_about(item)
 end
 
---- Takes the question about a link back, to ask it again later. SimpleUI closes
---- questions when the Kindle goes to sleep, without telling us.
+--- Whether the question can be answered: not closed by something else, and not
+--- behind a page, as SimpleUI's Home that opens just after KOReader has started.
+local function question_visible()
+    if not UIManager:isWidgetShown(state.window) then return false end
+    for i = #UIManager._window_stack, 1, -1 do
+        local widget = UIManager._window_stack[i].widget
+        if widget == state.window then break end
+        if widget.covers_fullscreen then return false end
+    end
+    return true
+end
+
+--- Takes the question about a link back, to ask it again later: only a tap is
+--- an answer. SimpleUI closes questions when the Kindle goes to sleep, and any
+--- program can close all windows, without telling us.
 local function postpone_prompt()
     if not state.prompt then return end
     UIManager:close(state.prompt)
     table.insert(state.links, 1, state.asked)
-    state.prompt, state.asked = nil, nil
+    state.prompt, state.window, state.asked = nil, nil, nil
 end
 
 --- Shows questions about files, and takes them back when the phone gives up.
@@ -377,7 +510,7 @@ function QuickShare:open(item)
             self:hideOverlay()
             self.ui.webbrowser:openDirectUrl(item.what)
         else
-            say(_("The Web Browser plugin is not installed.\n\n") .. item.what)
+            say(_("The Web Browser plugin is not installed.\n\n") .. label(item))
         end
         return
     end
@@ -387,6 +520,16 @@ function QuickShare:open(item)
         require("apps/reader/readerui"):showReader(path)
     else
         say(_("This file is no longer there: ") .. item.what, 3)
+    end
+end
+
+--- Keeps a link or text in To Be Read, on Home. A link is downloaded there.
+function QuickShare:readLater(item)
+    local reading = self.ui.readingmode
+    if not reading or not reading.readLater or not reading:readLater(item.kind == "link" and item.what or INBOX .. "/" .. item.what) then
+        say(_("This could not be added to To Be Read. You can find it in Settings → Quick Share → Received items.") .. "\n\n" .. label(item))
+    elseif not self.ui.document and (state.overlay or self:inFront()) then
+        UIManager:show(Notification:new{ text = item.kind == "link" and _("Link saved in To Be Read") or _("Saved in To Be Read") })
     end
 end
 
@@ -535,7 +678,9 @@ local function tick()
         local items
         items, state.offset = items_since(state.offset or 0)
         for __, item in ipairs(items) do state.plugin:arrived(item) end
+        remember() -- before any question is shown
         check_questions()
+        if state.prompt and not question_visible() then postpone_prompt() end
         update_awake()
         open_next()
         if state.plugin then state.plugin:updateOverlay() end
@@ -563,8 +708,28 @@ end
 function QuickShare:init()
     state.plugin = self
     if not state.offset then
-        -- Items from earlier sessions are in the list; don't announce them again.
-        state.offset = select(2, items_since(0))
+        -- Items from earlier sessions are in the list; don't announce them again,
+        -- unless they were waiting for an answer when KOReader stopped.
+        local items, open = nil, {}
+        items, state.offset = items_since(0)
+        local noted, places, fine = G_reader_settings:readSetting("quickshare_unanswered"), {}, true
+        if noted ~= nil and type(noted) ~= "table" then noted, fine = {}, false end
+        for i, item in ipairs(noted or {}) do
+            if type(item) == "table" and type(item.at) == "number" and type(item.sum) == "string" then
+                open[item.at], places[i] = item.sum, item.at
+            else
+                fine = false -- from before there were checksums, with the address
+                break
+            end
+        end
+        for __, item in ipairs(items) do
+            if ask() and open[item.at] and open[item.at] == md5(item.line) then
+                item.old = true
+                table.insert(state.links, item)
+            end
+        end
+        state.noted = fine and table.concat(places, " ") or nil
+        if not fine then remember() end -- takes them out of the settings
     end
     self.ui.menu:registerToMainMenu(self)
     if link == nil then
@@ -589,7 +754,7 @@ function QuickShare:init()
         if lfs.attributes(OUT .. "/open") then
             os.remove(OUT .. "/open")
             self:startSession()
-        elseif (wanted() or lfs.attributes(OUT .. "/restore")) and not state.timer then
+        elseif (wanted() or #state.links > 0 or lfs.attributes(OUT .. "/restore")) and not state.timer then
             self:wake()
         end
     end)
@@ -600,8 +765,18 @@ function QuickShare:onShowQuickShare()
     return true
 end
 
---- The button is not visible in a book.
 function QuickShare:onReaderReady()
+    -- A text that was kept for later is being read now.
+    local file = self.ui.document and self.ui.document.file or ""
+    if file:sub(1, #INBOX + 1) == INBOX .. "/" and self.ui.readingmode and self.ui.readingmode.notLater then
+        for __, item in ipairs((items_since(0))) do
+            if item.kind == "text" and INBOX .. "/" .. item.what == file then
+                self.ui.readingmode:notLater(file)
+                break
+            end
+        end
+    end
+    -- The button is not visible in a book.
     if state.session and not state.suspended and has_button() then
         UIManager:show(Notification:new{ text = _("Quick Share is on. To stop it: Tools → Quick Share."), timeout = 4 })
     end
@@ -717,7 +892,7 @@ function QuickShare:addToMainMenu(menu_items)
             },
             {
                 text = _("Ask before opening links and receiving files"),
-                help_text = _("When this is off, links open by themselves and anyone nearby can send files while Quick Share is on."),
+                help_text = _("For each link you can choose Open, Read later or Decline. When this is off, links open by themselves and anyone nearby can send files while Quick Share is on."),
                 checked_func = ask,
                 callback = function() G_reader_settings:saveSetting("quickshare_ask", not ask()) end,
             },

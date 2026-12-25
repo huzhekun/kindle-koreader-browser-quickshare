@@ -13,7 +13,8 @@ It also sets the font, margins, text size and line spacing of that view, and tur
 Markdown into HTML with the helper, which is much faster than doing it in Lua
 and downloads the page's images.
 
-Pages that were read are saved and listed among the books: see articles.lua.
+Pages that were read are saved and listed among the books: see articles.lua. So are links
+to read later, which later.lua gets in the background.
 
 Nothing in webbrowser.koplugin is changed, so it can be updated freely.
 ]]
@@ -39,6 +40,11 @@ local MAX_PAGE = 6 * 1024 * 1024
 local LONG, START = 40000, 8000
 local TMP = "/var/tmp/readingmode"
 local SHOW = TMP .. ".show" -- what a page may load: its images and the fonts
+local LATER = TMP .. ".later" -- for articles to read later, away from the page on screen
+-- All of this is in memory, on a disk of 64 MB that the Kindle uses too. The helper stops at
+-- 46 MB of pictures; hardly any page has half of that. With less room than this, only text.
+local ROOM = 24 * 1024 * 1024
+local WEB = "^[Hh][Tt][Tt][Pp][Ss]?://"
 
 -- Saved articles are an extra: without them, or when they fail, reading mode works as before.
 local loaded, articles = pcall(dofile, HERE .. "/articles.lua")
@@ -54,6 +60,11 @@ local function article(name, ...)
     if ok then return value end
     logger.warn("readingmode: saved articles,", name .. ":", value)
 end
+
+local has_loading, loading = pcall(dofile, HERE .. "/loading.lua") -- or the browser's own messages
+if not has_loading then logger.warn("readingmode: no loading messages:", loading) end
+
+local has_view, full_view = pcall(dofile, HERE .. "/articleview.lua") -- or the browser's own look
 
 pcall(ffi.cdef, "int nice(int);")
 
@@ -142,6 +153,30 @@ local function fallback_mode()
     return mode
 end
 
+--- Writes a file for the helper. False when it did not fit: it would make half a page of it.
+local function put(file, text)
+    local f = io.open(file, "wb")
+    if not f then return false end
+    local ok = f:write(text)
+    ok = f:close() and ok
+    if not ok then os.remove(file) end
+    return ok and true or false
+end
+
+--- Whether there is room in memory for the pictures of one more page. Those of the page on
+--- screen do not count when `own`: the helper drops them for the new ones.
+local function room(own)
+    local free = util.diskUsage(TMP:match("^.*/")).available
+    if not free then return true end
+    if own and lfs.attributes(SHOW, "mode") == "directory" then
+        for name in lfs.dir(SHOW) do
+            if name:match("^%x+%.img$") then free = free + (lfs.attributes(SHOW .. "/" .. name, "size") or 0) end
+        end
+    end
+    if free < ROOM then logger.warn("readingmode: no room in memory for pictures:", free) end
+    return free >= ROOM
+end
+
 local function page_sink(chunks)
     local size = 0
     return function(chunk)
@@ -172,20 +207,21 @@ local function download_compressed(url)
         "--proto", "=http,https", "--proto-redir", "=http,https", "--connect-timeout", "10", "--max-time", "20",
         "--user-agent", "Mozilla/5.0 (compatible; KOReader)", "--header", "Accept: text/html,application/xhtml+xml",
         "--write-out", "%{stderr}%{exitcode}\\n%{http_code}\\n%{content_type}\\n%{url_effective}\\n", "--url", url,
-    } .. " 2>" .. info .. " | head -c " .. MAX_PAGE + 1 .. " >" .. file)
+    } .. " 2>" .. info .. " | { head -c " .. MAX_PAGE + 1 .. " >" .. file .. " || rm -f " .. file .. "; }")
     local f = io.open(info, "r")
     local text = f and f:read("*a") or ""
     if f then f:close() end
     os.remove(info)
     local exit, code, kind, final = text:match("^(%d+)\n(%d+)\n([^\n]*)\n([^\n]*)\n")
-    local size = lfs.attributes(file, "size") or 0
+    local size = lfs.attributes(file, "size")
+    if exit and not size then return nil, "not saved" end -- the disk in memory is full
     if exit and size > MAX_PAGE then return nil, "page too large" end
     if exit == "6" or exit == "7" or exit == "28" then return nil, "no connection or timeout" end
     if exit ~= "0" then return false end
     if code ~= "200" then return nil, "HTTP " .. code end
     local charset, why = check_kind(kind)
     if not charset then return nil, why end
-    return { file = file, url = final:match("^https?://") and final or url, charset = charset ~= "" and charset or nil }
+    return { file = file, url = final:match(WEB) and final or url, charset = charset ~= "" and charset or nil }
 end
 
 --- Downloads the page itself. Returns { file or body, url, charset } or nil and why not.
@@ -213,21 +249,17 @@ local function download(request, url)
     local final = headers.location
     return {
         body = table.concat(chunks),
-        url = final and final:match("^https?://") and final or url,
+        url = final and final:match(WEB) and final or url,
         charset = charset ~= "" and charset or nil,
     }
 end
 
---- Runs the helper; returns Markdown, or nil when there is no article.
+--- Runs the helper; returns Markdown, or nil when there is no article, and why if it is something else.
 local function convert(page, whole)
     local input, output = TMP .. ".html", TMP .. ".md"
     os.remove(output)
-    local f
     if not page.file then
-        f = io.open(input, "wb")
-        if not f then return nil end
-        f:write(page.body)
-        f:close()
+        if not put(input, page.body) then return nil, "not saved" end
         page.file, page.body = input, nil
     end
     local args = { HERE .. "/reader", "--format", "md", "--url", page.url }
@@ -239,8 +271,8 @@ local function convert(page, whole)
     table.insert(args, input)
     table.insert(args, output)
     -- 0: converted, 3: nothing to show, anything else: the helper itself failed.
-    os.execute(util.shell_escape(args) .. " >/dev/null 2>&1; e=$?; [ $e = 0 ] || [ $e = 3 ] || echo readingmode: helper failed with $e >&2")
-    f = io.open(output, "rb")
+    os.execute(util.shell_escape(args) .. " >/dev/null 2>&1; e=$?; [ $e = 0 ] || [ $e = 3 ] || { rm -f " .. output .. "; echo readingmode: helper failed with $e >&2; }")
+    local f = io.open(output, "rb")
     local text = f and f:read("*a")
     if f then f:close() end
     os.remove(output)
@@ -371,7 +403,7 @@ local function browser_page(view)
     local ui = current_ui()
     local web = ui and ui.webbrowser
     local page = web and web.current_page
-    if page and page.markdown == view.markdown and (page.source_url or ""):match("^https?://") then return web, page end
+    if page and page.markdown == view.markdown and (page.source_url or ""):match(WEB) then return web, page end
 end
 
 --- Finds the address of the page in `view`, and the place where the reader left it.
@@ -381,11 +413,13 @@ local function identify(view)
     if not asked then return end
     local old = asked:gsub("#.*", "") -- how places were filed before there were saved articles
     local from = article("address", asked) or old
-    local url = finals[old] and article("address", finals[old]) or from
+    -- A page that was read before knows its address, also when the link leads elsewhere by now.
+    local final = page and page.readingmode_meta and page.readingmode_meta.url or finals[old]
+    local url = final and article("address", final) or from
     view.readingmode_url, view.readingmode_old_url = url, old
     view.readingmode_from = from ~= url and from or nil
     local all = places:readSetting("places") or {}
-    view.readingmode_place = article("place", url) or all[url] or all[old]
+    view.readingmode_place = article("place", url, from) or all[url] or all[old]
     if web then
         -- Left over from the page before, it would keep the browser from noticing that this one closes.
         web.replacing_viewer = nil
@@ -418,6 +452,7 @@ end
 local function fetch_images(view, args)
     local job = { view = view, args = args }
     active = job
+    article("queue", "pause") -- goes on when these pictures are there
     view.readingmode_loading = true
     args[2] = "--background"
     -- The helper writes the page when it is done, and when it takes long also before that.
@@ -435,6 +470,11 @@ local function fetch_images(view, args)
         if not job.pid then
             -- The helper drops old pictures, but a page that is being saved needs them.
             if article("busy") then return UIManager:scheduleIn(0.25, job.poll) end
+            if not room(true) then -- the text is there
+                cancel()
+                article("swapped", view)
+                return
+            end
             -- Only the child runs the helper. No shell or blocking wait in the UI.
             job.pid = process.runInSubProcess(function()
                 pcall(function() ffi.C.nice(10) end) -- turning pages comes first
@@ -459,23 +499,25 @@ local function fetch_images(view, args)
     UIManager:scheduleIn(0.1, job.poll) -- let the first paint finish
 end
 
+--- The largest width and height of a picture, for the helper. `full`: for the full-screen view.
+local function picture_size(full)
+    local screen = Device.screen
+    local bar = full and 0 or screen:scaleBySize(14) -- the scroll bar and its gap
+    -- Two thirds of a screen leaves room for a caption.
+    return { tostring(screen:getWidth() - 2 * margin_px() - bar), tostring(math.floor(screen:getHeight() * 2 / 3)) }
+end
+
 --- The first pass reads only cached pictures. Exit 2 means some are missing.
 local function render(text, view)
     serial = serial + 1
     local path = TMP .. "." .. ffi.C.getpid() .. "-" .. serial
     local input, output = path .. ".md", path .. ".html"
     os.remove(output)
-    local f = io.open(input, "wb")
-    if not f then return nil end
-    f:write(text)
-    f:close()
+    if not put(input, text) then return nil end
     local args = { HERE .. "/reader", "--cached", input, output }
     if images() then
-        local screen = Device.screen
         table.insert(args, SHOW)
-        -- 14: the scroll bar and its gap. Two thirds of a screen leaves room for a caption.
-        table.insert(args, tostring(screen:getWidth() - 2 * margin_px() - screen:scaleBySize(14)))
-        table.insert(args, tostring(math.floor(screen:getHeight() * 2 / 3)))
+        for __, size in ipairs(picture_size(view.readingmode_wide)) do table.insert(args, size) end
     end
     local status = os.execute(util.shell_escape(args) .. " >/dev/null 2>&1")
     local html = result(output)
@@ -498,8 +540,8 @@ local function on_device(whole)
             seen.page, seen.why = download(request, url)
         end
         if not seen.page then return nil, seen.why end
-        local text = convert(seen.page, whole)
-        return text, not text and (whole and _("no text on this page") or _("no article found on this page")) or nil
+        local text, why = convert(seen.page, whole)
+        return text, why or not text and (whole and _("no text on this page") or _("no article found on this page")) or nil
     end
 end
 fetch.reader = on_device(false)
@@ -514,14 +556,18 @@ function fetch.jina(request, url)
         headers = { ["user-agent"] = "Mozilla/5.0 (compatible; KOReader)" },
         sink = page_sink(chunks),
     }
-    if not ok or tonumber(code) ~= 200 then return nil, tostring(status or code) end
+    if not ok then return nil, tostring(code) end
+    if tonumber(code) ~= 200 then return nil, "Jina answered " .. tostring(status or "HTTP " .. code) end
     local text = table.concat(chunks)
+    -- It turns error pages into text too, and says so above it. Some sites send real pages with an error code.
+    local problem = tonumber(text:sub(1, 3000):match("\nWarning: Target URL returned error (%d+)"))
+    if problem and (problem == 404 or problem == 410 or #text < 3000) then return nil, "HTTP " .. problem end
     return text ~= "" and text or nil, text == "" and _("empty answer") or nil
 end
 
---- Stands in for the browser's request function on Jina addresses.
-local function readable(request, reqt)
-    local url = reqt.url:sub(#GATEWAY + 1)
+--- Gets the text of a page. Returns it and the address where it was found, if known, or nil and
+--- the reasons, one for each mode.
+local function page_text(request, url)
     local modes = { default_mode(), fallback_mode() }
     local reasons, seen, start = {}, {}, socket.gettime()
     for __, mode in ipairs(modes) do
@@ -529,19 +575,49 @@ local function readable(request, reqt)
         local ok, text, why = pcall(fetch[mode], request, url, seen)
         if ok and text then
             os.remove(TMP .. ".html")
-            local address = url:gsub("#.*", "")
-            addresses[text_key(text)] = address
-            finals[address] = seen.page and seen.page.url ~= url and seen.page.url or nil
             logger.info("readingmode:", mode, url, ("text after %.1f s"):format(socket.gettime() - start))
-            reqt.sink(text)
-            return 1, 200, {}, "HTTP/1.1 200 OK"
+            return text, seen.page and seen.page.url
         end
         why = tostring(ok and why or text)
         logger.info("readingmode:", mode, "failed:", why, url)
         table.insert(reasons, NAMES[mode] .. ": " .. why)
     end
     os.remove(TMP .. ".html")
-    return nil, table.concat(reasons, "\n")
+    return nil, reasons
+end
+
+--- Stands in for the browser's request function on Jina addresses.
+local function readable(request, reqt)
+    local url = reqt.url:sub(#GATEWAY + 1)
+    article("queue", "pause")
+    local text, more = page_text(request, url)
+    if not text then
+        local why = table.concat(more, "\n")
+        if has_loading then loading.failed(url, why) end
+        return nil, why
+    end
+    local address = url:gsub("#.*", "")
+    addresses[text_key(text)] = address
+    finals[address] = more ~= url and more or nil
+    reqt.sink(text)
+    return 1, 200, {}, "HTTP/1.1 200 OK"
+end
+
+local http_request -- the browser's own function
+
+--- For later.lua, in a process of its own. Returns the text, its address, and HTML that names
+--- the pictures it has put in `folder`; or nil and the reasons.
+local function fetch_later(url, folder)
+    TMP = folder .. "/page"
+    local text, more = page_text(http_request or require("socket.http").request, url)
+    if not text then return nil, more end
+    local html
+    local input, output = TMP .. ".md", TMP .. ".html"
+    if images() and room() and put(input, text) then
+        os.execute(util.shell_escape{ HERE .. "/reader", "--background", input, output, folder, unpack(picture_size(has_view)) } .. " >/dev/null 2>&1")
+        html = result(output)
+    end
+    return text, more or url, html
 end
 
 --- Applies our layout and faster conversion to the browser's page viewer.
@@ -580,13 +656,69 @@ local function improve_viewer()
         -- Drop the taps made while the page was loading. They would turn its pages.
         Device.input:inhibitInputUntil(true)
     end
+    if not has_view then logger.warn("readingmode: no full-screen view:", full_view) end
     local init, convert_in_lua = viewer.init, markdown.renderString
-    viewer.init = function(self, ...)
+    --- Makes the viewer's widgets, with our layout and `to_html` as converter. Returns
+    --- whether it worked, or the error. `full`: full screen. `menu`: a button for the page's menu.
+    local function build(self, to_html, full, menu)
+        markdown.renderString = to_html
+        -- Lets the page load its images and the fonts named in the CSS.
+        local new = html_widget.new
+        html_widget.new = function(class, options)
+            options.html_resource_directory = SHOW
+            if full then full_view.prepare(options) end
+            return new(class, options)
+        end
+        local new_buttons = button_table and button_table.new
+        if menu and articles and button_table then
+            button_table.new = function(class, options)
+                table.insert(options.buttons[1], { text = "☰", callback = function() article("page_menu", self) end })
+                return new_buttons(class, options)
+            end
+        end
+        local ok, err = pcall(init, self)
+        html_widget.new = new
+        if button_table then button_table.new = new_buttons end
+        markdown.renderString = convert_in_lua
+        if ok and full then ok, err = pcall(full_view.build, self, full) end
+        return ok, err
+    end
+    local host = { -- what the full-screen view needs from here
+        articles = articles, article = article, layout = layout,
+        page_for = page_for, replace = replace, save_place = save_place,
+        choices = { { _("Font"), "font", FONTS }, { _("Size"), "size", SIZES }, { _("Margins"), "margin", MARGINS }, { _("Spacing"), "spacing", SPACING } },
+        -- A white background would make every page look full to the very bottom.
+        css = function() return css() .. "\nhtml, body { background-color: transparent; }" end,
+    }
+    --- Goes back to the browser's own look, at the same place, when the full-screen view fails.
+    function host.plain(self)
+        local scroll = self.scroll_widget
+        local old = scroll and scroll.htmlbox_widget
+        if not old or not old.document then return end -- closed meanwhile
+        local place = { page = old.page_number, pages = old.page_count }
+        cancel(self)
+        local shown_html = self.readingmode_rest or scroll.html_body
+        self.readingmode_wide, self.readingmode_rest = nil, nil
+        local converted, html = pcall(render, self.markdown, self) -- for narrower pictures
+        local ok, err = build(self, function() return converted and html or shown_html end, nil, self.readingmode_url)
+        old:free()
+        self.readingmode_full = nil
+        if not ok then
+            logger.warn("readingmode: page closed:", err)
+            return self:onClose()
+        end
+        local box = self.scroll_widget.htmlbox_widget
+        self.readingmode_page = place.page > 1 and page_for(place, box.page_count) or 1
+        box:setPageNumber(self.readingmode_page)
+        self:refreshAfterNavigation()
+    end
+    viewer.init = function(self)
         cancel()
         local start = socket.gettime()
-        self.css = css()
+        self.css = has_view and host.css() or css()
         local page = identify(self)
-        markdown.renderString = function(text)
+        self.readingmode_wide = has_view or nil
+        local function to_html(text)
             -- The viewer can read local resources. If the helper fails, show
             -- plain text instead of passing unchecked markup to it.
             local ok, html = pcall(render, text, self)
@@ -599,29 +731,27 @@ local function improve_viewer()
         end
         os.execute("mkdir -p " .. SHOW .. " && ln -sf \"$PWD\"/fonts/noto/NotoS*.ttf " .. SHOW)
         if images() then self.dithered = true end -- smoother greys
-        -- Lets the page load its images and the fonts named in the CSS.
-        local new = html_widget.new
-        html_widget.new = function(class, options)
-            options.html_resource_directory = SHOW
-            return new(class, options)
-        end
-        -- A button for the page's menu.
-        local new_buttons = button_table and button_table.new
-        if articles and page and button_table then
-            button_table.new = function(class, options)
-                table.insert(options.buttons[1], { text = "☰", callback = function() article("page_menu", self) end })
-                return new_buttons(class, options)
+        local ok, err
+        if has_view then
+            ok, err = build(self, to_html, host)
+            if not ok then
+                logger.warn("readingmode: full-screen view not possible:", err)
+                local box = self.scroll_widget and self.scroll_widget.htmlbox_widget
+                if box then pcall(box.free, box) end
+                cancel(self)
+                self.readingmode_wide, self.readingmode_rest = nil, nil -- converts it again, with narrower pictures
             end
         end
-        local ok, err = pcall(init, self, ...)
-        html_widget.new = new
-        if button_table then button_table.new = new_buttons end
-        markdown.renderString = convert_in_lua
+        if not ok then ok, err = build(self, to_html, nil, page) end
         if not ok then cancel(self); error(err, 0) end
         logger.info(("readingmode: page ready after %.1f s"):format(socket.gettime() - start))
         shown = self
         go_to_place(self)
         if page then article("opened", self, page) end
+        local save, full = self.readingmode_shown, self.readingmode_full
+        if save and full then -- a new page gets its ending once it is saved
+            self.readingmode_shown = function() save() full:saved() end
+        end
         -- Not stopped by anything but closing the page: it would stay cut off.
         if self.readingmode_rest then UIManager:scheduleIn(0.5, function() show_rest(self) end) end
     end
@@ -630,9 +760,18 @@ end
 function ReadingMode:onSuspend()
     cancel()
     save_place(shown)
+    article("queue", "sleep")
 end
 ReadingMode.onExit = ReadingMode.onSuspend
 ReadingMode.onRestart = ReadingMode.onSuspend
+
+function ReadingMode:onResume() article("queue", "wake") end
+ReadingMode.onNetworkConnected = ReadingMode.onResume
+
+--- For Quick Share. Keeps a link or a received file in To Be Read; false when that is not possible.
+function ReadingMode:readLater(what) return article("later", what) or false end
+--- That file is being read now.
+function ReadingMode:notLater(file) article("not_later", file) end
 
 --- Calls `change` with a module of KOReader, now or when it gets loaded.
 local function when_loaded(name, change)
@@ -701,18 +840,37 @@ function ReadingMode:init()
     if not ok then logger.warn("readingmode: browser button", err) end
     self.ui.menu:registerToMainMenu(self)
     improve_viewer()
-    article("start", { show = SHOW, ui = current_ui, save_place = save_place })
+    if has_loading then
+        loading.start(articles and {
+            later = function(url, why) return article("later", url, why) end,
+            pending = function(url, why) return article("is_pending", url, why) end,
+            remove = function(file) article("remove", file) end,
+        } or {}, function() local ui = current_ui() return ui and ui.webbrowser end)
+    end
+    article("start", {
+        show = SHOW, ui = current_ui, save_place = save_place,
+        explain = has_loading and loading.explain or function(why) return why, "perhaps" end,
+        later = LATER, fetch = fetch_later,
+        loading = function() return active ~= nil end,
+        connected = function()
+            local ok, connected = pcall(function() return require("ui/network/manager"):isConnected() end)
+            return ok and connected
+        end,
+    })
     when_loaded("apps/reader/readerui", open_articles)
     -- All plugins are loaded by now; this is the browser's own module.
     local http = package.loaded["webbrowser_http"]
     if not http or http.readingmode then return end
     http.readingmode = true
     local original = http.request
+    http_request = original
     http.request = function(reqt, body)
         if type(reqt) == "table" and type(reqt.url) == "string" and reqt.sink
-            and reqt.url:sub(1, #GATEWAY) == GATEWAY and reqt.url:match("^https?://", #GATEWAY + 1) then
+            and reqt.url:sub(1, #GATEWAY) == GATEWAY and reqt.url:sub(#GATEWAY + 1):match(WEB) then
+            if has_loading then return loading.during(readable, original, reqt) end
             return readable(original, reqt)
         end
+        if has_loading then loading.before() end
         return original(reqt, body)
     end
 end
