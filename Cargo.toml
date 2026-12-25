@@ -1,0 +1,22 @@
+[package]
+name = "kindle-quickshare"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+
+[dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh"] }
+sha2 = "0.10"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

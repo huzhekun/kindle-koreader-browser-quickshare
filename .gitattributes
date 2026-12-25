@@ -1,0 +1,3 @@
+# These files run on the Kindle, which needs Unix line endings.
+* text=auto eol=lf
+*.png binary

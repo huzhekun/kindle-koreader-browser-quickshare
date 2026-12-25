@@ -1,0 +1,6 @@
+# Kindle build (glibc 2.20, needs cargo-zigbuild and ziglang from pip):
+#   cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.20
+[target.armv7-unknown-linux-gnueabihf]
+# glibc 2.20's loader crashes on "bind now" programs unless .rel.plt directly
+# follows .rel.dyn, which lld does not do. Partial RELRO avoids "bind now".
+rustflags = ["-Crelro-level=partial", "-Clink-arg=-Wl,-z,lazy"]

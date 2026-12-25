@@ -1,0 +1,8 @@
+target/
+target-arm/
+# Built programs, see README.md
+/quickshare.koplugin/kindle-quickshare
+/readingmode.koplugin/reader
+# Written by KOReader or Python
+*.old
+__pycache__/

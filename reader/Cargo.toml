@@ -1,0 +1,24 @@
+[package]
+name = "reader"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+dom_smoothie = "=0.20.0"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+
