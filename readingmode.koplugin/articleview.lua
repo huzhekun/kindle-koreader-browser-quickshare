@@ -3,8 +3,8 @@ The full-screen view of a web page, for main.lua.
 
 The browser's page viewer shows a title bar, a row of buttons and a scroll bar around
 the text. This takes the text out of it and shows that like a book: only the title and
-the page number below it, a menu after a tap in the middle, and what to do next after
-the last lines of a saved article.
+the page number below it, the same places to tap as in a book, a menu, and what to do
+next after the last lines of a saved article.
 
 The viewer stays what it was: main.lua, articles.lua and the browser find its text in
 `scroll_widget` and call the same functions. Only what it draws and how it takes taps
@@ -38,7 +38,7 @@ local T = require("ffi/util").template
 
 local Screen = Device.screen
 local GREY = Blitbuffer.gray(0.09) -- buttons
-local HINT = "readingmode_hint_shown" -- how to turn pages, only below the very first page
+local HINT = "readingmode_menu_hint_shown" -- show the new shortcuts once, also after an upgrade
 
 local M = {}
 
@@ -219,11 +219,17 @@ function Page:init()
     self.foot_page = label("", 14)
     self.title = title_of(self.view)
     self.foot_title = label(self.title, 14)
-    self.hint = not G_reader_settings:isTrue(HINT) and _("Tap the middle for the menu · Swipe to turn") or nil
+    if not G_reader_settings:isTrue(HINT) then
+        local mode = G_reader_settings:readSetting("activate_menu")
+        self.hint = mode == "swipe" and _("Menu · Swipe down from top or up from bottom")
+            or mode == "tap" and _("Tap top or bottom for menu")
+            or _("Menu · Tap top or bottom, or swipe inward")
+    end
     self[1] = self.scroll
     local function range() return self.dimen end
     self.ges_events = {
         TapPage = { GestureRange:new{ ges = "tap", range = range } },
+        HoldPage = { GestureRange:new{ ges = "hold", range = range } },
         SwipePage = { GestureRange:new{ ges = "swipe", range = range } },
     }
     if Device:hasKeys() then
@@ -611,7 +617,7 @@ function Page:paintTo(bb, x, y)
     local foot = y + h - footer_height() + math.floor((px(30) - size.h) / 2)
     self.foot_page:paintTo(bb, x + w - margin - size.w, foot)
     self.noticed = self:not_saved()
-    if self.hint and not self.hint_page then
+    if self.hint and not self.hint_page and not self.noticed and not self.view.readingmode_partial then
         self.hint_page = self:number()
         G_reader_settings:saveSetting(HINT, true)
     elseif self.hint_page ~= self:number() then
@@ -624,6 +630,84 @@ function Page:paintTo(bb, x, y)
     if self.menu then self.menu:paintTo(bb, x, y) end
 end
 
+-- The places to tap are those of KOReader's books, with their settings: both of a book's menus,
+-- at the top and at the bottom, are one here.
+local function inside(pos, x, y, w, h)
+    -- Like GestureRange and Geom:contains, include a point on the far boundary.
+    local width, height = Screen:getWidth(), Screen:getHeight()
+    x, y = x * width, y * height
+    return w > 0 and h > 0 and pos.x >= x and pos.x <= x + w * width and pos.y >= y and pos.y <= y + h * height
+end
+
+-- Test the direction as well as the position: custom top and bottom zones can overlap.
+local menu_zones = {
+    { "DTAP_ZONE_MENU", "south" }, { "DTAP_ZONE_MENU_EXT", "south" },
+    { "DTAP_ZONE_CONFIG", "north" }, { "DTAP_ZONE_CONFIG_EXT", "north" },
+}
+local function menu_area(pos, direction)
+    local mode = G_reader_settings:readSetting("activate_menu")
+    if (direction and mode == "tap") or (not direction and mode == "swipe") then return false end
+    local enabled = false
+    for _, entry in ipairs(menu_zones) do
+        local zone = G_defaults:readSetting(entry[1])
+        if zone and zone.w > 0 and zone.h > 0 and zone.x < 1 and zone.y < 1
+                and zone.x + zone.w > 0 and zone.y + zone.h > 0 then
+            enabled = true
+            if (not direction or direction == entry[2]) and inside(pos, zone.x, zone.y, zone.w, zone.h) then return true end
+        end
+    end
+    -- On a touch-only device the menu is also the way out. Keep the footer if all zones are disabled.
+    return not enabled and direction ~= "south" and pos.y >= Screen:getHeight() - footer_height()
+end
+
+-- Use only single light actions from the reader's gesture profile. Dispatching arbitrary
+-- actions here could operate on a different book behind the article.
+local light_actions = {
+    toggle_frontlight = "onToggleFrontlight",
+    increase_frontlight = "onIncreaseFlIntensity", decrease_frontlight = "onDecreaseFlIntensity",
+    increase_frontlight_warmth = "onIncreaseFlWarmth", decrease_frontlight_warmth = "onDecreaseFlWarmth",
+}
+local light_zones = {
+    tap = {
+        { "DTAP_ZONE_BOTTOM_LEFT", "tap_left_bottom_corner" }, { "DTAP_ZONE_BOTTOM_RIGHT", "tap_right_bottom_corner" },
+        { "DTAP_ZONE_TOP_LEFT", "tap_top_left_corner" }, { "DTAP_ZONE_TOP_RIGHT", "tap_top_right_corner" },
+    },
+    swipe = {
+        { "DSWIPE_ZONE_LEFT_EDGE", "one_finger_swipe_left_edge_" },
+        { "DSWIPE_ZONE_RIGHT_EDGE", "one_finger_swipe_right_edge_" },
+    },
+}
+local function light_gesture(ges)
+    local reader, files = package.loaded["apps/reader/readerui"], package.loaded["apps/filemanager/filemanager"]
+    local ui = reader and reader.instance or files and files.instance
+    local data = ui and ui.gestures and ui.gestures.data
+    local profile = data and data.gesture_reader
+    if not profile or not ui.devicelistener then return end
+    local direction = ges.direction
+    local suffix = direction and (direction == "north" and "up" or "down") or ""
+    for _, entry in ipairs(direction and light_zones.swipe or light_zones.tap) do
+        local action = profile[entry[2] .. suffix]
+        if type(action) == "table" then
+            local key, value = next(action)
+            local handle = light_actions[key] and ui.devicelistener[light_actions[key]]
+            local z = handle and not next(action, key) and G_defaults:readSetting(entry[1])
+            if z and inside(ges.pos, z.x, z.y, z.w, z.h) then
+                -- A device error must not replace the article with the fallback viewer.
+                local ok, err = pcall(handle, ui.devicelistener, value == 0 and ges or value)
+                if not ok then logger.warn("readingmode: light control failed:", err) end
+                return true
+            end
+        end
+    end
+end
+
+function Page:onHoldPage(_, ges)
+    if not self.menu and menu_area(ges.pos) then
+        self:show_menu("main")
+        return true
+    end
+end
+
 function Page:onTapPage(_, ges)
     if self.menu then
         for __, bar in ipairs(self.menu) do
@@ -632,11 +716,21 @@ function Page:onTapPage(_, ges)
         self:show_menu(nil)
         return true
     end
-    local third = self.dimen.w / 3
-    if ges.pos.x >= third and ges.pos.x < 2 * third then
+    if light_gesture(ges) then return true end
+    if menu_area(ges.pos) then
         self:show_menu("main")
-    else
-        self:turn(ges.pos.x >= third, true)
+        return true
+    end
+    if G_reader_settings:isTrue("page_turns_disable_tap") then return true end
+    -- Use the default for new books. getTapZones already accounts for the UI direction.
+    local forward, backward = require("apps/reader/modules/readerview").getTapZones{
+        inverse_reading_order = G_reader_settings:isTrue("inverse_reading_order"),
+    }
+    local function on(zone) return inside(ges.pos, zone.ratio_x, zone.ratio_y, zone.ratio_w, zone.ratio_h) end
+    if on(forward) then
+        self:turn(true)
+    elseif on(backward) then
+        self:turn(false)
     end
     return true
 end
@@ -646,16 +740,17 @@ function Page:onSwipePage(_, ges)
     if self.menu then
         self:show_menu(nil)
     elseif direction == "west" or direction == "east" then
-        self:turn(direction == "west", true)
+        if not G_reader_settings:isTrue("page_turns_disable_swipe") then self:turn(direction == "west", true) end
     elseif direction == "north" or direction == "south" then
-        self:turn(direction == "north")
+        if light_gesture(ges) then return true end
+        if menu_area(ges.pos, direction) then self:show_menu("main") end
     end
     return true
 end
 
 --- `sideways`: also in languages that turn pages the other way.
 function Page:turn(forward, sideways)
-    if sideways and BD.mirroredUILayout() then forward = not forward end
+    if sideways and G_reader_settings:isTrue("inverse_reading_order") ~= BD.mirroredUILayout() then forward = not forward end
     self:go(self:number() + (forward and 1 or -1))
 end
 
@@ -670,7 +765,7 @@ function Page:onCloseWidget()
 end
 
 -- A failure in here must not close KOReader or leave the reader stuck.
-for __, name in ipairs{ "paintTo", "go", "show_menu", "restyle", "about", "saved", "save_again", "onTapPage", "onSwipePage" } do
+for __, name in ipairs{ "paintTo", "go", "show_menu", "restyle", "about", "saved", "save_again", "onTapPage", "onHoldPage", "onSwipePage" } do
     local original = Page[name]
     Page[name] = function(self, ...)
         if self.failed then return true end

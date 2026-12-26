@@ -67,6 +67,21 @@ local mods = {
 mods["ui/widget/progresswidget"] = Widget:extend{ paintTo = function(self, _, x, y) self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height } end }
 for _, n in ipairs{ "container/centercontainer", "container/framecontainer", "container/leftcontainer", "horizontalspan", "iconwidget", "linewidget", "verticalgroup", "verticalspan" } do mods["ui/widget/" .. n] = mods["ui/widget/" .. n] or Widget:extend{} end
 for name, m in pairs(mods) do package.preload[name] = function() return m end end
+-- Where KOReader's books take taps: its default settings, and what its book view makes of them.
+local zones = {
+    DTAP_ZONE_MENU = { x = 0, y = 0, w = 1, h = 1/8 }, DTAP_ZONE_MENU_EXT = { x = 1/4, y = 0, w = 2/4, h = 1/5 },
+    DTAP_ZONE_CONFIG = { x = 0, y = 7/8, w = 1, h = 1/8 }, DTAP_ZONE_CONFIG_EXT = { x = 1/4, y = 4/5, w = 2/4, h = 1/5 },
+    DTAP_ZONE_BOTTOM_LEFT = { x = 0, y = 7/8, w = 1/8, h = 1/8 }, DTAP_ZONE_BOTTOM_RIGHT = { x = 7/8, y = 7/8, w = 1/8, h = 1/8 },
+    DSWIPE_ZONE_LEFT_EDGE = { x = 0, y = 0, w = 1/8, h = 1 }, DSWIPE_ZONE_RIGHT_EDGE = { x = 7/8, y = 0, w = 1/8, h = 1 },
+}
+G_defaults = { readSetting = function(_, name) return assert(zones[name], name) end }
+local back_width = 1/4
+package.preload["apps/reader/modules/readerview"] = function() return { getTapZones = function(self)
+    assert(self.inverse_reading_order == G_reader_settings:isTrue("inverse_reading_order"))
+    local forward, backward = { ratio_x = back_width, ratio_y = 0, ratio_w = 1 - back_width, ratio_h = 1 }, { ratio_x = 0, ratio_y = 0, ratio_w = back_width, ratio_h = 1 }
+    if mirrored ~= self.inverse_reading_order then forward.ratio_x, backward.ratio_x = 0, 1 - back_width end
+    return forward, backward
+end } end
 -- KOReader's store of pictures: `store.card` is ready, `store.fails` when it is locked.
 local store = { asked = 0, closed = 0, openDbConnection = function(self) self.db_conn = { set_busy_timeout = function(_, ms) self.wait = ms end } end }
 function store:getBookInfo(file, cover) self.asked = self.asked + 1 assert(cover and file:find("^/a/") and self.wait <= 200, "waits too long") if self.fails then error("database is locked") end return self.card and { cover_bb = self.card } end
@@ -113,7 +128,7 @@ local function make(pages, bottom, more)
     return page, view, box
 end
 local function at(x, y) return nil, { pos = Geom:new{ x = x, y = y } } end
-local function swipe(page, d) page:onSwipePage(nil, { direction = d }) end
+local function swipe(page, d, y, x) page:onSwipePage(nil, { ges = "swipe", direction = d, distance = 150, pos = { x = x or 100, y = y or 700 } }) end
 local function where(page) local n = updates updates = {} page:paintTo(canvas, 0, 0) return page:number(), table.concat(n, ",") end
 local function expect(page, number, how, what) local n, u = where(page) assert(n == number and u == how, ("%s: page %s, updates '%s'"):format(what, n, u)) end
 --- The callback behind a text on the screen.
@@ -124,10 +139,18 @@ local function find(w, text, cb)
 end
 local function did(...) local want = table.concat({ ... }, " ") local got = table.concat(calls, " ") calls = {} assert(got == want, "called: " .. got .. " instead of: " .. want) end
 
--- How to turn pages: below the very first page only, until it is turned
+-- Show the new hint once even on upgrade. A warning takes priority without using it up.
+settings.readingmode_hint_shown = true
+make(10, 300, { readingmode_save_failed = true })
+assert(not settings.readingmode_menu_hint_shown)
+for mode, hint in pairs{ swipe = "Menu · Swipe down from top or up from bottom", tap = "Tap top or bottom for menu" } do
+    settings.activate_menu = mode
+    assert(make(10, 300).foot_title.text == hint)
+    settings.activate_menu, settings.readingmode_menu_hint_shown = nil, nil
+end
 local page, view, box = make(10, 300)
-assert(page.foot_title.text:find("Tap the middle", 1, true) and settings.readingmode_hint_shown and page.foot_page.text == "1 of 10")
-page:show_menu("main") where(page) page:show_menu(nil) where(page) assert(page.foot_title.text:find("Tap the middle", 1, true))
+assert(page.foot_title.text == "Menu · Tap top or bottom, or swipe inward" and settings.readingmode_menu_hint_shown and page.foot_page.text == "1 of 10")
+page:show_menu("main") where(page) page:show_menu(nil) where(page) assert(page.foot_title.text:find("Tap top or bottom", 1, true))
 page:onTapPage(at(900, 700)) expect(page, 2, "partial", "no update more with the hint") assert(page.foot_title.text == "The walk")
 
 -- Layout and page turns: one update each
@@ -136,16 +159,104 @@ assert(box.dimen.w == W and box.dimen.h == H - 72 and view.button_table == nil a
 assert(page.foot_title.text == "The walk" and page.foot_page.text == "1 of 10")
 page:onTapPage(at(900, 700)) expect(page, 2, "partial", "tap right")
 swipe(page, "west") expect(page, 3, "partial", "swipe left")
-swipe(page, "north") expect(page, 4, "partial", "swipe up")
-page:onTapPage(at(100, 700)) expect(page, 3, "partial", "tap left")
-swipe(page, "east") expect(page, 2, "partial", "swipe right")
-swipe(page, "south") expect(page, 1, "partial", "swipe down")
+swipe(page, "north") expect(page, 3, "", "swipe up")
+page:onTapPage(at(100, 700)) expect(page, 2, "partial", "tap left")
+swipe(page, "east") expect(page, 1, "partial", "swipe right")
+swipe(page, "south") expect(page, 1, "", "swipe down")
 page:onTapPage(at(100, 700)) expect(page, 1, "", "nothing before page 1")
 mirrored = true page:onTapPage(at(100, 700)) expect(page, 2, "partial", "right to left") mirrored = false
-page:go(99) expect(page, 10, "partial", "last page") page:onTapPage(at(900, 100)) expect(page, 10, "", "nothing after it")
+page:go(99) expect(page, 10, "partial", "last page") page:onTapPage(at(900, 700)) expect(page, 10, "", "nothing after it")
+
+-- The menu opens where a book's two menus do. Check both sides of each boundary.
+local top, bottom = math.ceil(H / 8), math.ceil(H * 7 / 8)
+local menu_at = { {0, 0}, {W - 1, 0}, {0, top - 1}, {W - 1, top - 1}, {250, 299}, {749, 299}, {250, 1200}, {749, 1200}, {0, bottom}, {W - 1, bottom}, {0, H - 1}, {W - 1, H - 1} }
+for _, pos in ipairs(menu_at) do
+    for _, how in ipairs{ "onTapPage", "onHoldPage" } do
+        page[how](page, at(unpack(pos))) assert(page.menu) expect(page, 10, "ui", "open menu")
+        swipe(page, "south", 0) assert(not page.menu) expect(page, 10, "ui", "dismiss menu")
+    end
+end
+-- Between them the left quarter goes back, and all the rest forward.
+page:go(5) where(page)
+for _, pos in ipairs{ {0, top}, {249, top}, {249, 299}, {249, 700}, {0, bottom - 1} } do
+    page:onTapPage(at(unpack(pos))) expect(page, 4, "partial", "back") page:go(5) where(page)
+end
+for _, pos in ipairs{ {250, 301}, {500, 700}, {751, top}, {W - 1, top}, {749, 1199}, {W - 1, bottom - 1} } do
+    page:onHoldPage(at(unpack(pos))) assert(not page.menu) expect(page, 5, "", "slow press in the text")
+    page:onTapPage(at(unpack(pos))) expect(page, 6, "partial", "forward") page:go(5) where(page)
+end
+mirrored = true
+page:onTapPage(at(750, 700)) expect(page, 6, "partial", "forward, right to left") page:onTapPage(at(751, 700)) expect(page, 5, "partial", "back, right to left")
+page:onTapPage(at(0, bottom)) assert(page.menu) page:onHoldPage(at(0, 0)) assert(page.menu) expect(page, 5, "ui", "hold leaves the menu open")
+page:show_menu(nil) where(page) mirrored = false
+-- What the reader sets for books counts here too.
+back_width = 1/2 page:onTapPage(at(499, 700)) expect(page, 4, "partial", "other setting") page:onTapPage(at(500, 700)) expect(page, 5, "partial", "other setting") back_width = 1/4
+zones.DTAP_ZONE_MENU.h = 1/4 page:onTapPage(at(0, 374)) assert(page.menu) page:show_menu(nil) where(page) zones.DTAP_ZONE_MENU.h = 1/8
+-- Only sideways swipes turn pages. An inward swipe can begin in either extension.
+for _, one in ipairs{ { "south", top - 1 }, { "north", bottom } } do
+    swipe(page, one[1], one[2]) assert(page.menu) expect(page, 5, "ui", "swipe to the menu") swipe(page, one[1], one[2]) assert(not page.menu) where(page)
+end
+swipe(page, "south", 300, 750) assert(page.menu) page:show_menu(nil) where(page)
+swipe(page, "north", 1200, 250) assert(page.menu) page:show_menu(nil) where(page)
+swipe(page, "south", top) expect(page, 5, "", "down in the text") swipe(page, "north", bottom - 1) expect(page, 5, "", "up in the text")
+swipe(page, "south", bottom) expect(page, 5, "", "down at the bottom") swipe(page, "north", 0) expect(page, 5, "", "up at the top")
+swipe(page, "west", 0) expect(page, 6, "partial", "sideways at the top") swipe(page, "east", H - 1) expect(page, 5, "partial", "sideways at the bottom")
+settings.inverse_reading_order = true
+page:onTapPage(at(100, 700)) expect(page, 6, "partial", "inverse tap")
+swipe(page, "west") expect(page, 5, "partial", "inverse swipe")
+mirrored = true
+page:onTapPage(at(100, 700)) expect(page, 4, "partial", "inverse and mirrored tap")
+swipe(page, "west") expect(page, 5, "partial", "inverse and mirrored swipe")
+mirrored, settings.inverse_reading_order = false, nil
+settings.activate_menu = "swipe"
+page:onHoldPage(at(500, 5)) assert(not page.menu)
+page:onTapPage(at(500, 5)) expect(page, 6, "partial", "swipe only: tap falls through")
+settings.page_turns_disable_swipe = true
+swipe(page, "west") expect(page, 6, "", "no swipe turns")
+swipe(page, "south", 0) assert(page.menu) page:show_menu(nil) where(page)
+settings.activate_menu, settings.page_turns_disable_tap = "tap", true
+swipe(page, "north", H - 1) expect(page, 6, "", "tap only")
+page:onTapPage(at(500, 700)) expect(page, 6, "", "no tap turns")
+page:onTapPage(at(500, 10)) assert(page.menu) page:show_menu(nil) where(page)
+settings.activate_menu, settings.page_turns_disable_tap, settings.page_turns_disable_swipe = nil, nil, nil
+zones.DTAP_ZONE_MENU.h = 1
+swipe(page, "north", H - 1) assert(page.menu) page:show_menu(nil) where(page)
+zones.DTAP_ZONE_MENU.h = 1/8
+for k, z in pairs(zones) do if k:find("^DTAP_ZONE_[MC]") then z.old, z.h = z.h, 0 end end
+page:onTapPage(at(500, H - 1)) assert(page.menu, "way out with empty zones") page:show_menu(nil) where(page)
+for _, z in pairs(zones) do if z.old then z.h, z.old = z.old, nil end end
+
+-- Only a single assigned light action may reach the underlying device listener.
+do
+    local profile = {
+        one_finger_swipe_left_edge_up = { increase_frontlight = 0 },
+        one_finger_swipe_right_edge_down = { decrease_frontlight_warmth = 3 },
+        tap_left_bottom_corner = { toggle_frontlight = true }, tap_top_left_corner = { toggle_page_flipping = true },
+    }
+    local listener = { onToggleFrontlight = call("light"), onIncreaseFlIntensity = call("brighter"), onDecreaseFlWarmth = call("cooler") }
+    local fm = "apps/filemanager/filemanager"
+    local previous = package.loaded[fm]
+    package.loaded[fm] = { instance = { gestures = { data = { gesture_reader = profile } }, devicelistener = listener } }
+    functions.brighter = function(_, g) assert(g.distance == 150 and g.direction == "north") end
+    functions.cooler = function(_, n) assert(n == 3) end
+    swipe(page, "north", H - 1, 0) swipe(page, "south", 10, W - 1) page:onTapPage(at(0, H - 1))
+    did("brighter", "cooler", "light") assert(not warned) expect(page, 6, "", "light before menu")
+    profile.tap_right_bottom_corner, profile.tap_left_bottom_corner = profile.tap_left_bottom_corner, nil
+    page:onTapPage(at(W - 1, H - 1)) did("light")
+    profile.one_finger_swipe_left_edge_up.settings = { show_as_quickmenu = true }
+    swipe(page, "north", H - 1) assert(page.menu) did()
+    swipe(page, "south", 0, W - 1) assert(not page.menu) did()
+    page:onTapPage(at(10, 10)) assert(page.menu) page:show_menu(nil) where(page) did()
+    functions.light = function() error("light unavailable") end
+    page:onTapPage(at(W - 1, H - 1)) did("light")
+    assert(warned:find("light unavailable") and not page.failed and #soon == 0) warned = nil
+    package.loaded[fm] = previous
+end
+page:go(10) where(page) assert(page.ges_events.HoldPage[1].ges == "hold")
 
 -- Links come first, but not through the menu
-box.link = true assert(box:onTapText()) page:onTapPage(at(500, 700)) assert(page.menu and not box:onTapText())
+box.link = true assert(box:onTapText(at(20, 20)) and box:onTapText(at(500, 700)))
+page:onTapPage(at(500, 100)) assert(page.menu and not box:onTapText())
 assert(page[1] == page.menu and page[2] == view.scroll_widget)
 where(page) page:onTapPage(at(900, 700)) assert(not page.menu) expect(page, 10, "ui", "closing the menu turns no page") assert(box:onTapText())
 
@@ -176,8 +287,8 @@ page:show_menu(nil) where(page) assert(page[1] == page.ending)
 find(page.ending, "Next one")() did("open") assert(windows[1].kind == "info") -- it says when that fails
 find(page.ending, "Finished")() did("save_place", "finish", "onClose")
 page, view, box = make(3, 1300) assert(page:total() == 4)
-page:go(3) where(page) assert(not page:at_end()) page:onTapPage(at(900, 100)) expect(page, 4, "partial", "to the extra page") box.link = true assert(page:at_end() and box.page_number == 3 and not box:onTapText())
-page:onTapPage(at(100, 1400)) expect(page, 3, "partial", "and back") assert(box:onTapText())
+page:go(3) where(page) assert(not page:at_end()) page:onTapPage(at(900, 700)) expect(page, 4, "partial", "to the extra page") box.link = true assert(page:at_end() and box.page_number == 3 and not box:onTapText())
+page:onTapPage(at(100, 1200)) expect(page, 3, "partial", "and back") assert(box:onTapText())
 page:go(4) where(page) view.new_pages = 5 host.replace(view, "", "ui") box.page_number = 3 expect(page, 6, "ui", "pictures moved the end: still there")
 page, view = make(3, 300) functions.finish = function() error("no") end find(page.ending, "Finished")() did("save_place", "finish") assert(view.readingmode_url and windows[1].kind == "info")
 
@@ -260,6 +371,8 @@ page:show_menu("main") assert(find(page.menu, "Remove") == false and find(page.m
 view.readingmode_article = "/a/this" page:saved() assert(page:at_end()) expect(page, 3, "ui", "saved while the last page is open")
 page, view = make(3, 1300, { readingmode_article = false }) view.readingmode_article = "/a/this" page:saved() expect(page, 1, "ui part", "only the page number changes")
 page, view = make(3, 300, { readingmode_rest = "rest" }) assert(page:total() == nil and page.foot_page.text == "1") page:go(9) assert(page:number() == 3 and not page:at_end())
+where(page) page:onTapPage(at(10, 10)) assert(page.menu) expect(page, 3, "ui", "menu before full layout")
+swipe(page, "south") where(page)
 view.readingmode_partial = true where(page) assert(not page.ending and page.foot_title.text == "Only the beginning could be shown") view.readingmode_partial = nil
 
 -- Failures
