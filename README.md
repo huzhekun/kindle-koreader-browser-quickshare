@@ -13,6 +13,7 @@ Nothing has to be installed on the phone.
 | `readingmode.koplugin/` | KOReader plugin: makes the Web Browser plugin show articles in reading mode, with pictures, and keeps recent articles for offline reading |
 | `reader/` | The page converter, in Rust. Finds the article in a page, turns it into simple HTML and shrinks the pictures |
 | `home-screen/` | Two starters for the Kindle's Home: KOReader without the Kindle's own interface, and KOReader with Quick Share open |
+| `tinta/` | Optional: a quieter look for the [Tinta](https://github.com/henriquefps/tinta-koreader) dashboard, and a power button that works while it is open. Has its own [README](tinta/README.md) |
 | `scripts/` | Tests and tools, see below |
 
 ## What it needs
@@ -25,7 +26,8 @@ Nothing has to be installed on the phone.
 - Optional: [SimpleUI](https://github.com/doctorhetfield-cmd/simpleui.koplugin) for the
   Share and Browser buttons in the bottom bar
 
-None of these projects are changed by the plugins here.
+None of these projects are changed by the plugins here. The exception is Tinta, which is
+not needed for the rest: `tinta/` downloads it and builds a changed copy.
 
 ## Build
 
@@ -95,5 +97,8 @@ checks from a computer that the Kindle can be seen. Their usage is at the top of
 The Quick Share protocol was worked out with the help of
 [NearDrop](https://github.com/grishka/NearDrop) and
 [mtch3n/quickshare](https://github.com/mtch3n/quickshare).
+
+`tinta/` builds on [Tinta for KOReader](https://github.com/henriquefps/tinta-koreader) and is under
+its licence, the [GNU AGPL-3.0](tinta/LICENSE).
 
 This is an unofficial project, not connected to Amazon, Google or KOReader.

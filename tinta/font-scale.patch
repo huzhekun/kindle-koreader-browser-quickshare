@@ -1,0 +1,21 @@
+diff --git a/tinta.koplugin/ui/draw.lua b/tinta.koplugin/ui/draw.lua
+index d7087f8..b3b8fa1 100644
+--- a/tinta.koplugin/ui/draw.lua
++++ b/tinta.koplugin/ui/draw.lua
+@@ -48,7 +48,15 @@ function M.set_layer(n) layer = n or 0 end
+ 
+ ---------------------------------------------------------------- text
+ 
+-function M.face(size) return Font:getFace(T.FONT, size) end
++-- size is in px of this screen (ui/theme already scaled it), but Font:getFace scales what it gets by the screen
++-- again: ask for the size that comes out as `size` (it rounds up, hence the epsilon). On a 600 px screen the factor is 1.
++function M.face(size)
++    local ok, device = pcall(require, "device")   -- absent in the pure tests
++    local screen = ok and device.screen
++    local k = screen and screen.scaleBySize and screen:scaleBySize(1000) / 1000 or 1
++    if k ~= 1 then size = (size - 0.01) / k end
++    return Font:getFace(T.FONT, size)
++end
+ 
+ -- one line, truncated with "…" at max_w
+ function M.text(str, size, bold, max_w, fg)

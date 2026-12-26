@@ -3,6 +3,7 @@ target-arm/
 # Built programs, see README.md
 /quickshare.koplugin/kindle-quickshare
 /readingmode.koplugin/reader
+/tinta/build/
 # Written by KOReader or Python
 *.old
 __pycache__/
